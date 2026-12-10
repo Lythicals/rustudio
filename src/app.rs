@@ -2021,7 +2021,7 @@ impl Editor {
     /// script made) over the place file, and New / Open would replace it.
     /// Studio disables these during a playtest; refuse them here so every
     /// route (menus, shortcuts, MCP, plugins) is covered.
-    fn refuse_during_play(&mut self, what: &str) -> bool {
+    pub(crate) fn refuse_during_play(&mut self, what: &str) -> bool {
         if self.game.is_playing() {
             self.warn(format!("Stop the playtest before you {what}."));
             return true;
@@ -2101,6 +2101,9 @@ impl Editor {
             let refs = self.game.doc.paste(bytes, parent, "Insert from file");
             self.info(format!("Inserted {} object(s) from {name}", refs.len()));
             self.select(refs);
+            return;
+        }
+        if self.refuse_during_play("open a place") {
             return;
         }
         match Document::from_place_bytes(bytes, name.to_string()) {
@@ -7357,6 +7360,71 @@ mod insert_gui_tests {
         ed.confirm_ui(&ctx);
         assert!(ed.confirm_saving.is_none());
         assert_ne!(ed.game.doc.id, orig_doc_id, "successful save should proceed with pending action");
+    }
+
+    #[test]
+    fn save_refused_during_playtest_preserves_original_file_and_server_scripts() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            super::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let root = ed.game.doc.dom.root_ref();
+        let sss = ed
+            .game
+            .doc
+            .find_child(root, "ServerScriptService")
+            .expect("ServerScriptService");
+        ed.game.doc.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("KeepMeServerScript")
+                .with_property("Source", "print('keep me')".to_string()),
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "rustudio-play-save-guard-{}.rbxl",
+            std::process::id()
+        ));
+        ed.save_to(tmp.clone());
+        let original_bytes = std::fs::read(&tmp).expect("initial place saved");
+
+        ed.start_play(rustudio_engine::runtime::RunMode::Play);
+        assert!(ed.game.is_playing(), "playtest should be running");
+
+        ed.run_action("save");
+        ed.run_action("save_as");
+        ed.save_to(tmp.clone());
+        ed.save_cloud(rustudio_account::VersionType::Saved, false);
+
+        assert!(
+            !ed.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs),
+            "Save As dialog must not open while playing"
+        );
+        assert!(
+            !ed.cloud_upload_pending(),
+            "cloud save must not start while playing"
+        );
+        let after_bytes = std::fs::read(&tmp).expect("place file still present");
+        assert_eq!(
+            after_bytes, original_bytes,
+            "saving mid-playtest must never overwrite the original place file"
+        );
+
+        ed.stop_play();
+        let reloaded = Document::open(&tmp).expect("reopen saved place");
+        let reloaded_sss = reloaded
+            .find_child(reloaded.dom.root_ref(), "ServerScriptService")
+            .expect("ServerScriptService");
+        assert!(
+            reloaded.find_named(reloaded_sss, "KeepMeServerScript").is_some(),
+            "server script must still exist in the saved place file"
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
