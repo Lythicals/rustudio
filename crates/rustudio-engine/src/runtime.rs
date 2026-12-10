@@ -5521,6 +5521,8 @@ fn newindex_routed(
             if new <= 0.0 && old > 0.0 {
                 w.fire(r, "Died", vec![]);
                 w.died.push(r);
+                drop(w);
+                domains::anim::note_died_fired(lua, r);
             }
         }
         return Ok(());

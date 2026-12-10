@@ -451,15 +451,25 @@ impl ServerPhase {
         };
         for e in &self.npc_events {
             match e {
-                npc::NpcEvent::State(h, old, new) => {
+                npc::NpcEvent::State(h, old, new, died_fired) => {
                     let Some(h) = m(*h) else { continue };
+                    // A rootless death the server's Humanoid state machine
+                    // already took to Dead (an NPC that lost its root) fired
+                    // its StateChanged there.
+                    if map.is_none()
+                        && *died_fired
+                        && *new == State::Dead
+                        && rustudio_engine::runtime::domains::anim::state_machine_state(&rt.lua, h) == Some("Dead")
+                    {
+                        continue;
+                    }
                     let item = |s: State| {
                         LEnumItem::from_name("HumanoidStateType", s.enum_name())
                             .and_then(|e| rustudio_engine::ltypes::enum_value(&rt.lua, e).ok())
                             .unwrap_or(Value::Nil)
                     };
                     rt.fire(h, "StateChanged", vec![item(*old), item(*new)]);
-                    if map.is_none() && *new == State::Dead && *old != State::Dead {
+                    if map.is_none() && *new == State::Dead && *old != State::Dead && !*died_fired {
                         rt.fire(h, "Died", vec![]);
                     }
                     match new {
@@ -5332,10 +5342,11 @@ impl Game {
         }
     }
 
-    /// NPC Humanoid death: emits `StateChanged(_, Dead)`, records `Dead` for
-    /// `GetState()`, and breaks the model's joints when `BreakJointsOnDeath`
-    /// is enabled (Roblox default: `true`).
-    pub(super) fn kill_npc(&mut self, humanoid: Ref) {
+    /// NPC Humanoid death: emits `StateChanged(_, Dead)` (and Died, unless
+    /// `died_fired`: the script's Health write or TakeDamage fired it),
+    /// records `Dead` for `GetState()`, and breaks the model's joints when
+    /// `BreakJointsOnDeath` is enabled (Roblox default: `true`).
+    pub(super) fn kill_npc(&mut self, humanoid: Ref, died_fired: bool) {
         if !self.doc.exists(humanoid) {
             return;
         }
@@ -5363,7 +5374,7 @@ impl Game {
                     .state_of(model)
                     .unwrap_or(State::Running);
                 if prev != State::Dead {
-                    s.npcs.events.push(npc::NpcEvent::State(humanoid, prev, State::Dead));
+                    s.npcs.events.push(npc::NpcEvent::State(humanoid, prev, State::Dead, died_fired));
                 }
                 false
             }
@@ -7234,7 +7245,8 @@ impl Game {
                 }
                 self.kill_character();
             } else {
-                self.kill_npc(h);
+                // (Died already fired: every `died` entry comes with it.)
+                self.kill_npc(h, true);
             }
         }
         #[cfg(target_arch = "wasm32")]

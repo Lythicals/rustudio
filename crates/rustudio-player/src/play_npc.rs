@@ -85,7 +85,10 @@ struct NpcView {
 }
 
 pub(super) enum NpcEvent {
-    State(Ref, State, State),
+    /// StateChanged(old, new). Entering Dead fires Died too, unless the
+    /// flag says a script's Health write or TakeDamage already fired it
+    /// (a rootless NPC's: Runtime's `died` list).
+    State(Ref, State, State, bool),
     Running(Ref, f32),
     Move(Ref, &'static str, f32),
 }
@@ -373,7 +376,12 @@ impl Game {
             let Some((humanoid, root)) = self.play.as_ref().and_then(|s| s.npcs.by_model.get(&model)).map(|n| (n.humanoid, n.root)) else {
                 continue;
             };
-            if !self.doc.exists(humanoid) || !self.doc.exists(root) || !workspace.is_some_and(|ws| self.doc.is_ancestor(ws, model)) {
+            // (A root that left the model no longer roots it, as in npc_scan:
+            // the runtime treats the Humanoid as rootless.)
+            if !self.doc.exists(humanoid)
+                || self.doc.dom.get_by_ref(root).map(|i| i.parent()) != Some(model)
+                || !workspace.is_some_and(|ws| self.doc.is_ancestor(ws, model))
+            {
                 self.npc_remove(model);
                 continue;
             }
@@ -383,7 +391,7 @@ impl Game {
                 _ => 100.0,
             };
             if health <= 0.0 {
-                self.kill_npc(humanoid);
+                self.kill_npc(humanoid, false);
                 continue;
             }
             if matches!(self.doc.prop_key(root, rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
@@ -628,7 +636,7 @@ impl Game {
             };
             if let Some((from, to)) = change {
                 n.last_speed = -1.0;
-                s.npcs.events.push(NpcEvent::State(humanoid, from, to));
+                s.npcs.events.push(NpcEvent::State(humanoid, from, to, false));
             }
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
             // Humanoid.Running / Swimming / Climbing (Studio: see hum_pre).
@@ -1107,6 +1115,126 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A rootless NPC (no HumanoidRootPart or Torso) fires Died once whether
+    /// Health = 0 or TakeDamage kills it; a rooted NPC killed by Health = 0
+    /// fires it once too (Roblox fires Died once per death; Studio 0.750: a
+    /// rooted NPC's Health = 0 fires it once, a frame later).
+    #[test]
+    fn a_rootless_npc_fires_died_once() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        assert!(game.is_playing());
+        let setup = r#"
+            _G.npcs = {}
+            local function npc(name, root_name, x)
+                local m = Instance.new("Model")
+                m.Name = name
+                local root = Instance.new("Part")
+                root.Name = root_name
+                root.Size = Vector3.new(2, 2, 1)
+                root.CFrame = CFrame.new(x, 10, 0)
+                root.Parent = m
+                local h = Instance.new("Humanoid")
+                h.MaxHealth = 50
+                h.Health = 50
+                h.Parent = m
+                m.Parent = workspace
+                local n = { h = h, died = 0 }
+                h.Died:Connect(function() n.died += 1 end)
+                _G.npcs[name] = n
+            end
+            npc("RootlessHealth", "Body", 0)
+            npc("RootlessDamage", "Body", 20)
+            npc("RootedHealth", "HumanoidRootPart", 40)
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 3);
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                "_G.npcs.RootlessHealth.h.Health = 0; _G.npcs.RootlessDamage.h:TakeDamage(50); _G.npcs.RootedHealth.h.Health = 0"
+            ),
+            None
+        );
+        let check = r#"
+            for name, n in _G.npcs do
+                assert(n.died == 1, name .. ': Died count ' .. n.died)
+            end
+        "#;
+        tick(&mut game, 3);
+        assert_eq!(game.run_luau(Side::Server, check), None);
+        tick(&mut game, 30);
+        assert_eq!(game.run_luau(Side::Server, check), None);
+    }
+
+    /// An NPC that lived with a root (Torso, or HumanoidRootPart) and then
+    /// lost it dies through the rootless Health setter, which fires Died; it
+    /// then enters Dead with one StateChanged and no second Died (Roblox
+    /// fires Died once per death).
+    #[test]
+    fn an_npc_that_lost_its_root_fires_died_once() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        assert!(game.is_playing());
+        // (RunService: the Humanoid state machine steps after PreAnimation.)
+        let setup = r#"
+            game:GetService("RunService")
+            _G.npcs = {}
+            local function npc(name, root_name, x)
+                local m = Instance.new("Model")
+                m.Name = name
+                local root = Instance.new("Part")
+                root.Name = root_name
+                root.Size = Vector3.new(2, 2, 1)
+                root.CFrame = CFrame.new(x, 10, 0)
+                root.Parent = m
+                local h = Instance.new("Humanoid")
+                h.Parent = m
+                h.MaxHealth = 50
+                h.Health = 50
+                m.Parent = workspace
+                local n = { h = h, root = root, died = 0, dead = 0 }
+                h.Died:Connect(function() n.died += 1 end)
+                h.StateChanged:Connect(function(_, new)
+                    if new == Enum.HumanoidStateType.Dead then n.dead += 1 end
+                end)
+                _G.npcs[name] = n
+            end
+            npc("TorsoOnly", "Torso", 0)
+            npc("RootPart", "HumanoidRootPart", 20)
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 3);
+        assert_eq!(game.run_luau(Side::Server, "for _, n in _G.npcs do n.root.Parent = nil end"), None);
+        tick(&mut game, 3);
+        assert_eq!(game.run_luau(Side::Server, "for _, n in _G.npcs do n.h.Health = 0 end"), None);
+        let check = r#"
+            local bad = {}
+            for name, n in _G.npcs do
+                if n.died ~= 1 or n.dead ~= 1 then
+                    table.insert(bad, `{name}: Died {n.died}, StateChanged to Dead {n.dead}`)
+                end
+            end
+            assert(#bad == 0, table.concat(bad, "; "))
+        "#;
+        tick(&mut game, 3);
+        assert_eq!(game.run_luau(Side::Server, check), None);
+        tick(&mut game, 30);
+        assert_eq!(game.run_luau(Side::Server, check), None);
     }
 
     #[test]

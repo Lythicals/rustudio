@@ -287,6 +287,9 @@ struct HumKept {
     unevaluated: Option<&'static str>,
     was_in_ws: bool,
     state: Option<&'static str>,
+    /// The rootless Health setter or TakeDamage fired Died for this death,
+    /// so entering Dead fires StateChanged without a second Died.
+    died_fired: bool,
 }
 
 #[derive(Default)]
@@ -306,6 +309,24 @@ pub fn set_physics_humanoids(lua: &Lua, hums: impl IntoIterator<Item = Ref>) {
         st.physics_hums.extend(hums);
     });
 }
+
+/// A rootless Humanoid's Health write or TakeDamage fired Died
+/// (`Runtime`'s Health setter): the state machine's Dead transition for
+/// this death does not fire it again.
+pub fn note_died_fired(lua: &Lua, hum: Ref) {
+    let _ = with_hums(lua, |st| {
+        if let Some(k) = st.kept.get_mut(&hum) {
+            k.died_fired = true;
+        }
+    });
+}
+
+/// The state the Humanoid state machine (`step_humanoids`) last took this
+/// Humanoid to, if it has stepped it.
+pub fn state_machine_state(lua: &Lua, hum: Ref) -> Option<&'static str> {
+    with_hums(lua, |st| st.kept.get(&hum).and_then(|k| k.state)).ok().flatten()
+}
+
 fn with_hums<R>(lua: &Lua, f: impl FnOnce(&mut HumStore) -> R) -> mlua::Result<R> {
     let doc_id = world(lua)?.d().id;
     if lua.app_data_ref::<HumStore>().is_none() {
@@ -539,7 +560,7 @@ fn hum_float_arg(lua: &Lua, args: &MultiValue, at: usize) -> mlua::Result<f32> {
     }
 }
 
-fn fire_hum_state_events(lua: &Lua, hum: Ref, from: &'static str, to: &'static str) -> mlua::Result<()> {
+fn fire_hum_state_events(lua: &Lua, hum: Ref, from: &'static str, to: &'static str, died: bool) -> mlua::Result<()> {
     let fire_one = |ev: &str, active: bool| -> mlua::Result<()> {
         let args = match ev {
             "Died" => vec![],
@@ -577,7 +598,7 @@ fn fire_hum_state_events(lua: &Lua, hum: Ref, from: &'static str, to: &'static s
     if let Some(ev) = state_event(to) {
         if to == "Seated" {
             world(lua)?.fire(hum, "Seated", vec![Value::Boolean(true), Value::Nil]);
-        } else {
+        } else if to != "Dead" || died {
             fire_one(ev, true)?;
         }
     }
@@ -699,7 +720,7 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             }
             None => false,
         };
-        let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state) = with_hums(lua, |st| {
+        let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state, died_fired) = with_hums(lua, |st| {
             let k = st.kept.entry(h).or_insert_with(|| HumKept {
                 fresh: true,
                 was_in_ws: true,
@@ -721,6 +742,9 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             if root.is_some() && health > 0.0 {
                 k.lived = true;
             }
+            if health > 0.0 {
+                k.died_fired = false;
+            }
             let prev_healthy = k.healthy[1];
             k.healthy = [prev_healthy, root.is_some() && health > 0.0];
             let moves = k.owned && root.is_some();
@@ -730,7 +754,7 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             } else {
                 std::mem::take(&mut k.fresh)
             };
-            (fresh, k.owned, prev_healthy, k.lived, lost_neck, asked, k.state)
+            (fresh, k.owned, prev_healthy, k.lived, lost_neck, asked, k.state, k.died_fired)
         })?;
         let cur_state = kept_state.unwrap_or(cur_state);
         let moves = owned && root.is_some();
@@ -824,10 +848,13 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             with_hums(lua, |st| {
                 if let Some(k) = st.kept.get_mut(&h) {
                     k.state = Some(to);
+                    if to == "Dead" {
+                        k.died_fired = false;
+                    }
                 }
             })?;
             world(lua)?.humanoid_states.insert(h, to);
-            fire_hum_state_events(lua, h, cur_state, to)?;
+            fire_hum_state_events(lua, h, cur_state, to, !(to == "Dead" && died_fired))?;
         }
     }
     Ok(())
@@ -924,7 +951,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                         prev
                     })?;
                     if to != from {
-                        fire_hum_state_events(lua, this, from, to)?;
+                        fire_hum_state_events(lua, this, from, to, true)?;
                     }
                 }
                 return Ok(MultiValue::new());
@@ -966,6 +993,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                         if next <= 0.0 {
                             world(lua)?.died.push(this);
                             world(lua)?.fire(this, "Died", vec![]);
+                            note_died_fired(lua, this);
                         }
                     }
                 }
