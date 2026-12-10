@@ -7589,6 +7589,10 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
             drop(w);
             Ok(Some(vec3_value(lua, s)?))
         }
+        (_, "CollisionGroupId") if doc::is_a(class, "BasePart") => {
+            let id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
+            Ok(Some(Value::Integer(id as i64)))
+        }
         (_, "Mass" | "AssemblyMass") if doc::is_a(class, "BasePart") => {
             // Plastic density × volume; a character's assembly is its whole
             // model (less Massless parts), other parts count alone.
@@ -8127,6 +8131,23 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![Value::String(lua.create_string("WorldPivot")?)]);
         w.fire(r, "Changed:WorldPivot", vec![]);
+        return Ok(true);
+    }
+    if key == "CollisionGroup" && doc::is_a(class, "BasePart") {
+        let s = match value {
+            Value::String(s) => s.to_str()?.to_string(),
+            _ => return Err(rt_err("Unable to assign property CollisionGroup. string expected")),
+        };
+        let old_id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
+        store_prop(lua, r, "CollisionGroup", Variant::String(s))?;
+        let new_id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
+        let mut w = world(lua)?;
+        w.fire(r, "Changed", vec![Value::String(lua.create_string("CollisionGroup")?)]);
+        w.fire(r, "Changed:CollisionGroup", vec![]);
+        if old_id != new_id {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string("CollisionGroupId")?)]);
+            w.fire(r, "Changed:CollisionGroupId", vec![]);
+        }
         return Ok(true);
     }
     match (class, key) {
@@ -10471,15 +10492,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetKeyframeSequenceAsync" => {
             let v = arg(args, 1);
-            match &v {
+            let id_str = match &v {
                 Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
-                Value::String(_) => {}
+                Value::String(s) => s.to_str()?.to_string(),
                 other => {
                     return Err(rt_err(format!(
                         "Unable to cast {} to ContentId",
                         cast_type_name(other)
                     )));
                 }
+            };
+            if let Ok(validator) = lua.globals().get::<mlua::Function>("__rs_validate_anim_id") {
+                validator.call::<Value>((id_str.as_str(), false))?;
             }
             let r = create_any(lua, "KeyframeSequence")?;
             one(inst_value(lua, r)?)
@@ -13567,6 +13591,13 @@ pub(crate) fn script_tool_move(lua: &Lua, tool: Ref, new_parent: Ref) -> mlua::R
         d.dom.get_by_ref(m).filter(|i| rustudio_core::doc::is_a(&i.class, "Model"))?.children().iter().copied().find(|c| d.class_of(*c).is_some_and(|k| k == "Humanoid"))
     };
     if let Some(h) = humanoid_of(new_parent) {
+        if w.side == Side::Client {
+            // Client Parent writes into Character only replicate to the server from the player's Backpack.
+            let from_backpack = d.class_of(old).is_some_and(|k| k == "Backpack");
+            if !from_backpack {
+                return Ok(None);
+            }
+        }
         return Ok(Some((h, Some(tool))));
     }
     let to_backpack = d.class_of(new_parent).is_some_and(|k| k == "Backpack");

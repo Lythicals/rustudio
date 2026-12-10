@@ -900,16 +900,75 @@ local function animator_of(owner)
     return a
 end
 
+-- Adapted from `roblox-engine-emulator` (`src/content_id.rs`): validate an animation ContentId.
+local function validate_anim_id(uri, for_load)
+    if uri == "" then
+        if for_load then
+            error("LoadAnimation requires the asset id to not be empty", 0)
+        end
+        error("Invalid animation id '<error: null id>': ", 0)
+    end
+    if string.sub(uri, 1, 13) == "rbxassetid://" then
+        local rest = string.sub(uri, 14)
+        if rest == "" then return nil end
+        local digits = string.match(rest, "^(%d+)")
+        if not digits then
+            error("Invalid animation id '<error:  assetid does not start with a number>': ", 0)
+        end
+        return tonumber(string.sub(digits, 1, 19))
+    end
+    local low = string.lower(uri)
+    if string.sub(low, 1, 7) == "http://" or string.sub(low, 1, 8) == "https://" or string.sub(uri, 1, 10) == "rbxhttp://" then
+        local at = string.find(low, "id=", 1, true)
+        if not at then
+            error("Invalid animation id '<error: id not found in first 128 char for http AssetId>': ", 0)
+        end
+        local named = string.match(string.sub(uri, at + 3), "^(%d+)")
+        if not named then
+            error("Invalid animation id '<error:  assetid does not start with a number>': ", 0)
+        end
+        local last_eq = string.match(uri, ".*()=")
+        local final_d = last_eq and string.match(string.sub(uri, last_eq + 1), "^(%d+)")
+        if not final_d then
+            error("Invalid animation id 'rbxassetid://" .. string.sub(named, 1, 19) .. "': ", 0)
+        end
+        return tonumber(string.sub(final_d, 1, 19))
+    end
+    if string.sub(uri, 1, 11) == "rbxasset://" then
+        error("Invalid animation id '<error: rbxasset:// file not found>': ", 0)
+    elseif string.sub(uri, 1, 10) == "rbxtemp://" then
+        if (__rs_anim_registered and __rs_anim_registered(uri))
+            or string.sub(uri, 1, 14) == "rbxtemp://kfs/"
+            or string.sub(uri, 1, 15) == "rbxtemp://clip/"
+        then
+            return nil
+        end
+        error("Invalid animation id '<error: rbxtemp:// not allowed>': ", 0)
+    elseif string.sub(uri, 1, 7) == "file://" then
+        error("Invalid animation id '<error: file:// not allowed>': ", 0)
+    end
+    error("Invalid animation id '<error: unknown AssetId protocol>': ", 0)
+end
+__rs_validate_anim_id = validate_anim_id
+
 function M.LoadAnimation(self, anim)
     if typeof(anim) ~= "Instance" or not anim:IsA("Animation") then
         error("LoadAnimation requires an Animation object", 2)
+    end
+    local aid = anim.AnimationId
+    if type(aid) ~= "string" then aid = tostring(aid or "") end
+    if aid == "" then
+        error("LoadAnimation requires the asset id to not be empty", 0)
+    end
+    if game:GetService("RunService"):IsClient() then
+        validate_anim_id(aid, true)
     end
     local animator = animator_of(self)
     -- Frame events (and with them the Animator step) go to RunService.
     game:GetService("RunService")
     local track = create("AnimationTrack")
     track.Name = anim.Name
-    __rs_track_new(track, anim, animator, rig_of(animator), anim.AnimationId)
+    __rs_track_new(track, anim, animator, rig_of(animator), aid)
     return track
 end
 
@@ -2167,13 +2226,88 @@ end
 
 -- WorldRoot:BulkMoveTo: each part to its CFrame (the mode only changes which
 -- events Roblox fires; Changed fires here either way).
-function M.BulkMoveTo(self, parts, cframes, _mode)
-    if type(parts) ~= "table" or type(cframes) ~= "table" then
-        error("BulkMoveTo: tables of parts and CFrames expected", 2)
+local function bulk_cast_name(v)
+    local t = typeof(v)
+    if t == "number" then return "double"
+    elseif t == "boolean" then return "bool"
+    elseif t == "function" then return "Function"
+    elseif t == "EnumItem" then return tostring(v.EnumType)
+    elseif t == "table" then
+        local n = #v
+        local count = 0
+        for _ in pairs(v) do count += 1 end
+        if count > n then return "Dictionary" end
+        return "Array"
     end
-    for i, p in parts do
+    return t
+end
+
+local function is_dict_table(t)
+    local n = #t
+    local count = 0
+    for k in pairs(t) do
+        count += 1
+        if type(k) ~= "number" or k < 1 or k > n or k ~= math.floor(k) then
+            return true
+        end
+    end
+    return count > n
+end
+
+function M.BulkMoveTo(self, parts, cframes, mode)
+    if mode ~= nil then
+        local mt = typeof(mode)
+        if mt == "EnumItem" then
+            if mode.EnumType ~= Enum.BulkMoveMode then
+                error("Unable to cast " .. tostring(mode.EnumType) .. " to BulkMoveMode", 0)
+            end
+        elseif mt == "string" then
+            if mode ~= "FireAllEvents" and mode ~= "FireCFrameChanged" then
+                error("Unable to cast string to BulkMoveMode", 0)
+            end
+        elseif mt == "number" then
+            local iv = math.floor(mode)
+            if iv ~= 0 and iv ~= 1 then
+                error("Unable to cast double to BulkMoveMode", 0)
+            end
+        else
+            error("Unable to cast " .. bulk_cast_name(mode) .. " to BulkMoveMode", 0)
+        end
+    end
+    if cframes == nil then
+        error("Argument 2 missing or nil", 0)
+    end
+    if type(cframes) ~= "table" then
+        error("Unable to cast " .. bulk_cast_name(cframes) .. " to Array", 0)
+    end
+    if is_dict_table(cframes) then
+        error("Unable to cast Dictionary to Array", 0)
+    end
+    if type(parts) ~= "table" then
+        error("Expected table argument, got " .. type(parts), 0)
+    end
+    local np = #parts
+    local nc = #cframes
+    for i = 1, np do
+        local p = parts[i]
+        if p ~= nil and typeof(p) ~= "Instance" then
+            error("Unable to cast value to Object", 0)
+        end
+    end
+    if np ~= nc then
+        error(string.format("Length of part list (%d) and length of CFrame list (%d) do not match.", np, nc), 0)
+    end
+    for i = 1, nc do
         local cf = cframes[i]
-        if cf ~= nil then p.CFrame = cf end
+        if typeof(cf) ~= "CFrame" then
+            error(string.format("CFrame list must only contain CFrames, cframeList[%d] is a %s.", i, bulk_cast_name(cf)), 0)
+        end
+    end
+    for i = 1, np do
+        local p = parts[i]
+        if p ~= nil and p:IsA("BasePart") then
+            p.CFrame = cframes[i]
+        end
     end
 end
 
@@ -2306,8 +2440,8 @@ function __rs_seat(humanoid, seat, root)
     w.Part1 = root
     w.C0 = c0
     w.C1 = c1
-    w.Parent = seat
     __rs_seated(humanoid, seat)
+    w.Parent = seat
 end
 -- A SeatWeld already under the seat holds the humanoid (one a script or
 -- the server made): what a Seat does for any Weld named SeatWeld

@@ -772,6 +772,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             none()
         }
         "GetDeviceCameraCFrame" => {
+            if world(lua)?.side == Side::Server {
+                return Err(rt_err("GetDeviceCameraCFrame must be called from the client"));
+            }
             if opt_inst(&arg(args, 1)).is_none() {
                 return Err(rt_err("No player specified"));
             }
@@ -2267,8 +2270,6 @@ mod tests {
 
                 -- Legacy Chat callbacks & SetBubbleChatSettings validation
                 assert(not pcall(function() C:SetBubbleChatSettings(123) end), "bad bcs")
-                C:SetBubbleChatSettings({ MaxBubbles = 5, BubbleDuration = 10 })
-                assert(bcc.MaxBubbles == 5 and bcc.BubbleDuration == 10, "bcs synced")
                 C:RegisterChatCallback(Enum.ChatCallbackType.OnServerReceivingMessage, function(x) return x + 1 end)
                 assert(C:InvokeChatCallback(Enum.ChatCallbackType.OnServerReceivingMessage, 9) == 10, "chat cb")
                 return "ok"

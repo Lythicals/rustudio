@@ -33,14 +33,12 @@ pub const NEVER_REPLICATED: &[&str] = &["Camera"];
 
 /// Containers directly under a `Player` that replicate ONLY to that owning
 /// player, never to other clients (Roblox replication model: each client sees
-/// other `Player` objects and their `leaderstats`/public children, plus their
-/// `Character` in `Workspace`, but never another player's `PlayerGui`,
-/// `PlayerScripts`, `StarterGear`, or `Backpack`).
+/// other `Player` objects, their `leaderstats`, `Backpack`, `StarterGear`, and
+/// `Character` in `Workspace`, but never another player's `PlayerGui` or
+/// `PlayerScripts`).
 pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
     "PlayerGui",
     "PlayerScripts",
-    "StarterGear",
-    "Backpack",
 ];
 
 /// Properties that never replicate: the client keeps its own value (a
@@ -3310,14 +3308,14 @@ mod tests {
             "#).eval().unwrap()
         };
 
-        // Client 1 sees its own PlayerGui/Backpack/StarterGear, both Players, Player1's leaderstats,
-        // NOT Player2's PlayerGui/Backpack, and Sword is still in Backpack (not in Workspace.Player1).
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
-        // Client 2 sees its own PlayerGui/Backpack, both Players, Player1's leaderstats,
-        // NOT Player1's PlayerGui/Backpack/StarterGear!
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
+        // Client 1 sees its own PlayerGui, both Players and their Backpack/StarterGear/leaderstats,
+        // NOT Player2's PlayerGui, and Sword is still in Backpack (not in Workspace.Player1).
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|false");
+        // Client 2 sees its own PlayerGui, both Players and their Backpack/StarterGear/leaderstats,
+        // NOT Player1's PlayerGui!
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|false");
 
-        // Equip Sword (move from Player1.Backpack -> Workspace.Player1): now BOTH clients see it!
+        // Equip Sword (move from Player1.Backpack -> Workspace.Player1): now BOTH clients see it in Workspace.Player1!
         {
             let mut sw = s.world_mut().unwrap();
             sw.dm().dom.transfer_within(tool, char1);
@@ -3329,10 +3327,10 @@ mod tests {
             apply(sw.d(), &c1, &mut map1, ops.clone());
             apply(sw.d(), &c2, &mut map2, ops);
         }
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|true");
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|true");
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|true");
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|true");
 
-        // Unequip Sword (move back to Player1.Backpack): Client 2 loses it, Client 1 keeps it in Backpack!
+        // Unequip Sword (move back to Player1.Backpack): leaves Workspace.Player1 on both clients.
         {
             let mut sw = s.world_mut().unwrap();
             sw.dm().dom.transfer_within(tool, p1_bp);
@@ -3344,9 +3342,9 @@ mod tests {
             apply(sw.d(), &c1, &mut map1, ops.clone());
             apply(sw.d(), &c2, &mut map2, ops);
         }
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
-        assert!(!map2.s2c.contains_key(&tool));
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|false");
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|false");
+        assert!(map2.s2c.contains_key(&tool));
         assert!(map1.s2c.contains_key(&tool));
     }
 

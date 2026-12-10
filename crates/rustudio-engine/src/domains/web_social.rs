@@ -571,8 +571,10 @@ response={details={subscriptionState='NeverSubscribed'}}
 local d=m.GetUserSubscriptionDetailsAsync({},{UserId=1},'EXP-1');assert(d.SubscriptionState=='NeverSubscribed' and d.NextRenewTime==nil)
 response={isSubscribed=false,isRenewing=false};local d=m.GetUserSubscriptionStatusAsync({},{UserId=1},'EXP-1');assert(d.IsSubscribed==false and d.IsRenewing==false)
 response={subscriptionProductInfo={name='Subscription',subscriptionPeriod='Month',isForSale=true,priceInRobux=99,priceDiscountDetails={{type='Sale',percent=10,endTimeMs=1700000000000}}}}
+run.IsClient=function()return true end
 local d=m.GetSubscriptionProductInfoAsync({},'EXP-1');assert(d.Name=='Subscription' and d.SubscriptionPeriod=='Month' and d.DisplaySubscriptionPeriod=='/month' and d.PriceInRobux==99 and d.PriceDiscountDetails[1].EndTime.UnixTimestampMillis==1700000000000)
 response={};local ok,e=pcall(m.GetSubscriptionProductInfoAsync,{},'EXP-1');assert(not ok and e=='Product info not found for subscription: EXP-1')
+run.IsClient=function()return false end
 local h=m.GetUserSubscriptionPaymentHistoryAsync({},{UserId=1},'EXP-2');assert(#h==3 and h[1].PaymentStatus=='Refunded' and h[1].CycleStartTime.UnixTimestampMillis==1677801600000)
 local h=m.GetUserSubscriptionPaymentHistoryAsync({},{UserId=1},'EXP-3');assert(#h==2 and h[1].CycleEndTime.UnixTimestampMillis-h[1].CycleStartTime.UnixTimestampMillis==2592000000)
 local h=m.GetUserSubscriptionPaymentHistoryAsync({},{UserId=1},'EXP-4');assert(#h==0 and #warnings==1)

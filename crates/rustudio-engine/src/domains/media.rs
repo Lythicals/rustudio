@@ -1260,7 +1260,17 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
         "SourceInstance" | "TargetInstance" => match value {
             Value::Nil => Variant::Ref(Ref::none()),
             v => match opt_inst(v) {
-                Some(x) => Variant::Ref(x),
+                Some(x) => {
+                    let ok_cls = world(lua)
+                        .ok()
+                        .map(|w| class_of(w.d(), x))
+                        .is_some_and(|c| WIRABLE.contains(&c.as_str()));
+                    if ok_cls {
+                        Variant::Ref(x)
+                    } else {
+                        Variant::Ref(Ref::none())
+                    }
+                }
                 None => {
                     return Err(rt_err(format!(
                         "Unable to assign property {key}. Object expected, got {}",
@@ -1483,44 +1493,52 @@ fn connected_now(lua: &Lua, wire: Ref) -> mlua::Result<bool> {
 /// Brings a wire's Connected up to date, firing WiringChanged on a change.
 fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
     let now = connected_now(lua, wire)?;
-    // (The ends are read only when Connected changes.)
-    let same = media(lua)?.wires.entry(wire).or_default().connected == now;
-    if same {
-        return Ok(());
-    }
-    let ends = {
+    let new_ends = if now {
         let w = world(lua)?;
         let (s, sn, t, tn) = wire_ends(w.d(), wire);
         s.zip(t).map(|(s, t)| (s, sn, t, tn))
+    } else {
+        None
     };
-    let fire = {
+    let (prev_conn, prev_ends) = {
         let mut m = media(lua)?;
         let rec = m.wires.entry(wire).or_default();
-        if rec.connected == now {
-            None
-        } else {
-            m.graph_rev += 1;
-            let rec = m.wires.get_mut(&wire).expect("entry made above");
-            rec.connected = now;
-            let e = if now { ends.clone() } else { rec.ends.clone() };
-            rec.ends = if now { ends } else { None };
-            e
-        }
+        (rec.connected, rec.ends.clone())
     };
-    if let Some((s, sn, t, tn)) = fire {
-        let wv = inst_value(lua, wire)?;
-        let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
-        let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
-        let mut w = world(lua)?;
-        if now {
-            w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
-            w.fire(wire, "Changed:Connected", vec![]);
+    if prev_conn == now && prev_ends == new_ends {
+        return Ok(());
+    }
+    {
+        let mut m = media(lua)?;
+        m.graph_rev += 1;
+        let rec = m.wires.entry(wire).or_default();
+        rec.connected = now;
+        rec.ends = new_ends.clone();
+    }
+    let wv = inst_value(lua, wire)?;
+    // If previously connected (either disconnecting or reconnecting to different ends), fire disconnect on old ends.
+    if prev_conn {
+        if let Some((s, sn, t, tn)) = prev_ends {
+            let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+            let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+            let mut w = world(lua)?;
+            w.fire(s, "WiringChanged", vec![Value::Boolean(false), snv, wv.clone(), tv]);
+            w.fire(t, "WiringChanged", vec![Value::Boolean(false), tnv, wv.clone(), sv]);
+            if !now {
+                w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                w.fire(wire, "Changed:Connected", vec![]);
+            }
         }
-        w.fire(s, "WiringChanged", vec![Value::Boolean(now), snv, wv.clone(), tv]);
-        w.fire(t, "WiringChanged", vec![Value::Boolean(now), tnv, wv, sv]);
-        if !now {
+    }
+    if now {
+        if let Some((s, sn, t, tn)) = new_ends {
+            let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+            let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+            let mut w = world(lua)?;
             w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
             w.fire(wire, "Changed:Connected", vec![]);
+            w.fire(s, "WiringChanged", vec![Value::Boolean(true), snv, wv.clone(), tv]);
+            w.fire(t, "WiringChanged", vec![Value::Boolean(true), tnv, wv, sv]);
         }
     }
     Ok(())
@@ -1665,6 +1683,7 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
     let is_in_pin = tins.contains(&pin.as_str());
     let is_out_pin = touts.contains(&pin.as_str());
     if in_dm(d, this) && (is_in_pin || is_out_pin) {
+        let mut cand = Vec::new();
         for w in order {
             if !in_dm(d, w) {
                 continue;
@@ -1673,11 +1692,18 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
             if (is_out_pin && s == Some(this) && sn == pin)
                 || (is_in_pin && t == Some(this) && tn == pin)
             {
+                cand.push(w);
+            }
+        }
+        drop(wd);
+        for w in cand {
+            if connected_now(lua, w)? {
                 out.push(w);
             }
         }
+    } else {
+        drop(wd);
     }
-    drop(wd);
     Ok(one(Value::Table(list(lua, out)?)))
 }
 
@@ -1826,6 +1852,14 @@ fn loop_region(d: &Document, r: Ref, play: (f64, f64)) -> (f64, f64) {
 }
 
 fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result<MultiValue> {
+    if args.len() > 1 && !matches!(arg(args, 1), Value::Nil) {
+        if world(lua)?.side == Side::Server {
+            return Err(rt_err(format!(
+                "AudioPlayer:{}(atTime) cannot be used on the server",
+                if play { "Play" } else { "Stop" }
+            )));
+        }
+    }
     ensure_player(lua, r)?;
     if let Some(at) = crate::ltypes::num(&arg(args, 1)) {
         let mut m = media(lua)?;

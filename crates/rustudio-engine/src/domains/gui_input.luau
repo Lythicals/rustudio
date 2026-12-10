@@ -647,15 +647,24 @@ methods["UserInputService.GetUserCFrame"] = function(_, t)
 end
 methods["UserInputService.RecenterUserHeadCFrame"] = function() end
 -- No accelerometer or gyroscope (Studio's warnings, an empty InputObject).
+local function check_device_client(name)
+    local ok, rs = pcall(function() return game:GetService("RunService") end)
+    if ok and rs and rs:IsServer() and not rs:IsClient() then
+        error(name .. " data can only be used from local scripts", 0)
+    end
+end
 methods["UserInputService.GetDeviceAcceleration"] = function()
+    check_device_client("GetDeviceAcceleration")
     log("warn", "Trying to get acceleration data on a device without a accelerometer.")
     return input_object({ UserInputType = Enum.UserInputType.Accelerometer, UserInputState = Enum.UserInputState.Change })
 end
 LM.GetDeviceGravity = function()
+    check_device_client("GetDeviceGravity")
     log("warn", "Trying to get gravity data on a device without a accelerometer.")
     return input_object({ UserInputType = Enum.UserInputType.Accelerometer, UserInputState = Enum.UserInputState.Change })
 end
 LM.GetDeviceRotation = function()
+    check_device_client("GetDeviceRotation")
     log("warn", "Trying to get rotation data on a device without a gyroscope.")
     return input_object({ UserInputType = Enum.UserInputType.Gyro, UserInputState = Enum.UserInputState.Change }), CFrame.new()
 end
