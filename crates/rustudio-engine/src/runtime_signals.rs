@@ -517,7 +517,7 @@ pub(crate) unsafe fn fire_bindable_direct(
     }
     unsafe {
         for i in 2..=n {
-            if ffi::lua_type(l, i) == ffi::LUA_TTABLE {
+            if matches!(ffi::lua_type(l, i), ffi::LUA_TTABLE | ffi::LUA_TBUFFER) {
                 return false;
             }
         }
