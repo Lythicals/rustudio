@@ -926,23 +926,8 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
                     .with_app_data_ref::<World, _>(|w| w.d().dom.get_by_ref(r).is_some())
                     .unwrap_or(false);
                 if alive {
-                    let uname = ustr(key);
-                    if let Ok(ud) = lua.create_userdata(crate::ltypes::LSignal::inst_signal(r, uname)) {
-                        let pushed = lua.exec_raw_lua(|raw| {
-                            let cur = raw.state();
-                            if raw.push(&ud).is_ok() {
-                                if cur != l {
-                                    ffi::lua_xmove(cur, l, 1);
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        if pushed {
-                            return 1;
-                        }
-                    }
+                    crate::ltypes::inst_signal_push(l, r, ustr(key));
+                    return 1;
                 }
             }
             if rt.plain || rt.child_only || (key == "Position" && rt.core_special && rt.domains == 0 && !rt.ext && !rt.restricted && doc::is_a(class.as_str(), "BasePart")) {
@@ -1546,22 +1531,8 @@ unsafe fn fast_namecall(
                                         .with_app_data_ref::<World, _>(|w| w.d().dom.get_by_ref(r).is_some())
                                         .unwrap_or(false);
                                     if alive {
-                                        if let Ok(ud) = lua.create_userdata(crate::ltypes::LSignal::inst_signal(r, uname)) {
-                                            let pushed = lua.exec_raw_lua(|raw| {
-                                                let cur = raw.state();
-                                                if raw.push(&ud).is_ok() {
-                                                    if cur != l {
-                                                        ffi::lua_xmove(cur, l, 1);
-                                                    }
-                                                    true
-                                                } else {
-                                                    false
-                                                }
-                                            });
-                                            if pushed {
-                                                return 1;
-                                            }
-                                        }
+                                        crate::ltypes::inst_signal_push(l, r, uname);
+                                        return 1;
                                     }
                                 }
                             }
@@ -1707,6 +1678,202 @@ unsafe fn fast_namecall(
                             if editable::set_color_fast(r, ffi::lua_tonumber(l, 2), c.0) {
                                 ffi::lua_pushboolean(l, 1);
                                 return 0;
+                            }
+                        }
+                    }
+                    ("Fire", _) if inline_class == "BindableEvent" => {
+                        if signal_timing::fire_bindable_direct(lua, l, r, n) {
+                            ffi::lua_pushboolean(l, 1);
+                            return 0;
+                        }
+                    }
+                    ("GetDescendants", 1) => {
+                        let rt = route(inline_class, name, atom);
+                        if matches!(rt.disp, Disp::Method("GetDescendants", _))
+                            && rt.method.core
+                            && rt.method.domains == 0
+                            && !rt.restricted
+                        {
+                            let mut buf = [Ref::none(); 64];
+                            let desc_len = lua.with_app_data_ref::<World, _>(|w| {
+                                let d = w.d();
+                                if d.dom.root_ref() == r {
+                                    return None;
+                                }
+                                let inst = d.dom.get_by_ref(r)?;
+                                let mut tail = 0usize;
+                                for &c in inst.children() {
+                                    if tail >= 64 { return None; }
+                                    buf[tail] = c;
+                                    tail += 1;
+                                }
+                                let mut head = 0usize;
+                                while head < tail {
+                                    let cur = buf[head];
+                                    head += 1;
+                                    if let Some(ci) = d.dom.get_by_ref(cur) {
+                                        for &ch in ci.children() {
+                                            if tail >= 64 { return None; }
+                                            buf[tail] = ch;
+                                            tail += 1;
+                                        }
+                                    }
+                                }
+                                Some(tail)
+                            }).flatten();
+                            if let Some(len) = desc_len {
+                                if len == 0 {
+                                    ffi::lua_createtable(l, 0, 0);
+                                    return 1;
+                                }
+                                let slice = &buf[..len];
+                                if !domains::assets_cloud::scene::any_access_blocked(lua, slice) {
+                                    let mut slots = [0i64; 64];
+                                    let all_slots = lua.with_app_data_ref::<Cache, _>(|c| {
+                                        for (slot, &kr) in slots[..len].iter_mut().zip(slice.iter()) {
+                                            match c.slots.get(&kr) {
+                                                Some(&s) => *slot = s,
+                                                None => return false,
+                                            }
+                                        }
+                                        true
+                                    }).unwrap_or(false);
+                                    if all_slots {
+                                        let weak_table = ffi::lua_upvalueindex(7);
+                                        ffi::lua_createtable(l, len as _, 0);
+                                        ffi::luaL_checkstack(l, 2, std::ptr::null());
+                                        let mut all_hit = true;
+                                        for (i, &id) in slots[..len].iter().enumerate() {
+                                            if ffi::lua_rawgeti(l, weak_table, id as _) == ffi::LUA_TUSERDATA {
+                                                ffi::lua_rawseti(l, -2, (i + 1) as _);
+                                            } else {
+                                                ffi::lua_pop(l, 2);
+                                                all_hit = false;
+                                                break;
+                                            }
+                                        }
+                                        if all_hit {
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ("Destroy", 1)
+                        if inline_class != "DataModel"
+                            && inline_class != "Terrain"
+                            && inline_class != "MeshPart"
+                            && !matches!(inline_class.as_str(), "PlayerGui" | "PlayerScripts" | "Translator") =>
+                    {
+                        let rt = route(inline_class, name, atom);
+                        if matches!(rt.disp, Disp::Method("Destroy", _))
+                            && rt.method.core
+                            && rt.method.domains == 0
+                            && !rt.restricted
+                        {
+                            let fast_ok = lua.with_app_data_mut::<World, _>(|w| {
+                                if w.mode == RunMode::Edit
+                                    || (w.side == Side::Server && w.has_peer)
+                                    || w.authority.next_gen_replication
+                                    || w.listening.contains(&r)
+                                    || w.started.contains(&r)
+                                {
+                                    return false;
+                                }
+                                if w.destroyed.contains(&r) {
+                                    return true;
+                                }
+                                let d = w.d();
+                                let Some(inst) = d.dom.get_by_ref(r) else { return false };
+                                if inst.parent().is_some() || !inst.children().is_empty() {
+                                    return false;
+                                }
+                                if !lua.with_app_data_ref::<Signals, _>(|s| {
+                                    s.remote_queue.is_empty() && s.remote_queue_warned.is_empty()
+                                }).unwrap_or(false) {
+                                    return false;
+                                }
+                                if !lua.with_app_data_ref::<Cache, _>(|c| c.callbacks.is_empty()).unwrap_or(false) {
+                                    return false;
+                                }
+                                w.destroyed.insert(r);
+                                true
+                            });
+                            if fast_ok == Some(true) {
+                                ffi::lua_pushboolean(l, 1);
+                                return 0;
+                            }
+                        }
+                    }
+                    ("PivotTo", 2) => {
+                        if let Some(target) = crate::ltypes::cframe_at(l, 2) {
+                            let rt = route(inline_class, name, atom);
+                            if matches!(rt.disp, Disp::Method("PivotTo", _))
+                                && rt.method.core
+                                && rt.method.domains == 0
+                                && !rt.restricted
+                                && doc::is_a(inline_class.as_str(), "Model")
+                            {
+                                // Fast Model:PivotTo(cf) updating all parts + WorldPivotData in ONE World borrow
+                                // when no listeners, replication, or Edit-mode hooks apply.
+                                if let Ok(part_list) = model_parts(lua, r) {
+                                    let done = lua.with_app_data_mut::<World, _>(|w| {
+                                        if !w.now.is_empty()
+                                            || w.mode == RunMode::Edit
+                                            || w.authority.next_gen_replication
+                                            || w.item_changed
+                                            || (w.side == Side::Server && w.has_peer)
+                                            || w.listening.contains(&r)
+                                        {
+                                            return false;
+                                        }
+                                        let d = w.d();
+                                        for &(p, parent) in part_list.iter() {
+                                            if w.listening.contains(&p)
+                                                || !d.dom.get_by_ref(p).is_some_and(|i| i.parent() == parent)
+                                            {
+                                                return false;
+                                            }
+                                        }
+                                        let pivot = model_pivot(w, r);
+                                        let delta = cf_mul(&target, &cf_inv(&pivot));
+                                        let k_cf = rustudio_core::ukey!("CFrame");
+                                        let k_pp = rustudio_core::ukey!("PrimaryPart");
+                                        let k_wp = rustudio_core::ukey!("WorldPivotData");
+                                        let primary_moves = matches!(
+                                            w.d().prop_key(r, k_pp),
+                                            Some(Variant::Ref(pp))
+                                                if pp.is_some() && matches!(w.d().prop_key(pp, k_cf), Some(Variant::CFrame(_)))
+                                        );
+                                        let doc = w.dm();
+                                        for &(p, _) in part_list.iter() {
+                                            let cur_cf = match doc.dom.get_by_ref(p).and_then(|i| i.properties.get(&k_cf)) {
+                                                Some(Variant::CFrame(cf)) => Xform::from_cframe(cf),
+                                                _ => match doc.prop_key(p, k_cf) {
+                                                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                                                    _ => continue,
+                                                },
+                                            };
+                                            let moved = cf_mul(&delta, &cur_cf).orthonormalized();
+                                            if let Some(inst) = doc.dom.get_by_ref_mut(p) {
+                                                inst.properties.insert(k_cf, Variant::CFrame(moved.to_cframe()));
+                                            }
+                                            doc.mark_prop(p, k_cf);
+                                        }
+                                        if !primary_moves {
+                                            if let Some(inst) = doc.dom.get_by_ref_mut(r) {
+                                                inst.properties.insert(k_wp, Variant::OptionalCFrame(Some(target.to_cframe())));
+                                            }
+                                            doc.mark_prop(r, k_wp);
+                                        }
+                                        true
+                                    });
+                                    if done == Some(true) {
+                                        ffi::lua_pushboolean(l, 1);
+                                        return 0;
+                                    }
+                                }
                             }
                         }
                     }

@@ -730,9 +730,24 @@ impl AnyUserData {
     /// Checks whether the type of this userdata is `T`.
     #[inline]
     pub fn is<T: 'static>(&self) -> bool {
-        let type_id = self.type_id();
-        // We do not use wrapped types here, rather prefer to check the "real" type of the userdata
-        matches!(type_id, Some(type_id) if type_id == TypeId::of::<T>())
+        let target = TypeId::of::<T>();
+        let lua = self.0.lua.lock();
+        if matches!(lua.get_userdata_ref_type_id(&self.0).ok().flatten(), Some(tid) if tid == target) {
+            return true;
+        }
+        #[cfg(feature = "luau")]
+        unsafe {
+            let ref_thread = lua.ref_thread();
+            if ffi::lua_type(ref_thread, self.0.index) == ffi::LUA_TUSERDATA {
+                let tag = ffi::lua_userdatatag(ref_thread, self.0.index);
+                if (64..128).contains(&tag)
+                    && (*lua.extra.get()).inline_tag_aliases[tag as usize] == Some(target)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Checks whether the type of this userdata is a [proxy object] for `T`.

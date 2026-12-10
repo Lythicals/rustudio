@@ -346,6 +346,7 @@ pub const NUMBERRANGE_TAG: std::ffi::c_int = 77;
 pub const INST_TAG: std::ffi::c_int = 78;
 pub const OBJ_TAG: std::ffi::c_int = 79;
 pub const CONN_TAG: std::ffi::c_int = 80;
+pub const SIGNAL_TAG: std::ffi::c_int = 81;
 const CFRAME_LEN: usize = std::mem::size_of::<Xform>();
 const _: () = assert!(CFRAME_LEN == 48);
 
@@ -5762,6 +5763,202 @@ impl UserData for LSignal {
     }
 }
 
+/// Zero-table, zero-heap-box inline tagged Luau userdata (`SIGNAL_TAG`) for all Instance signals
+/// (`part.Changed`, `part:GetPropertyChangedSignal(...)`, `RunService.Heartbeat`, `be.Event`, etc.).
+/// 16 bytes inline, `Copy`, zero Drop; `AnyUserData::is::<LSignal>()` matches via `inline_tag_aliases`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LInstSignal {
+    pub inst: rbx_dom_weak::types::Ref,
+    pub name: rbx_dom_weak::Ustr,
+}
+
+#[inline]
+pub unsafe fn inst_signal_push(
+    l: *mut mlua::ffi::lua_State,
+    inst: rbx_dom_weak::types::Ref,
+    name: rbx_dom_weak::Ustr,
+) {
+    unsafe {
+        let p = mlua::ffi::lua_newuserdatataggedwithmetatable(
+            l,
+            std::mem::size_of::<LInstSignal>(),
+            SIGNAL_TAG,
+        ) as *mut LInstSignal;
+        p.write_unaligned(LInstSignal { inst, name });
+    }
+}
+
+impl UserData for LInstSignal {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(SIGNAL_TAG)
+    }
+    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        f.add_meta_field("__type", "RBXScriptSignal");
+        f.add_meta_field_with("__index", |lua| {
+            crate::cmeta::cached(lua, "rs_inst_signal_index", |lua| {
+                let inner = lua.create_function(|lua, (this, key): (mlua::AnyUserData, String)| {
+                    let key = key.split('\0').next().unwrap_or(&key);
+                    let sig = *this.borrow::<LInstSignal>()?;
+                    if key == "__inst" {
+                        return crate::runtime::inst_value(lua, sig.inst);
+                    }
+                    if key == "__name" {
+                        return Ok(Value::String(lua.create_string(sig.name.as_str())?));
+                    }
+                    if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
+                        if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                            let self_type = (!matches!(key, "ConnectParallel" | "connectParallel"))
+                                .then_some("RBXScriptSignal");
+                            return crate::cmeta::method(lua, key, None, Some(f), self_type)
+                                .map(Value::Function);
+                        }
+                    }
+                    Err(rt_err(format!("{key} is not a valid member of RBXScriptSignal")))
+                })?;
+                crate::cmeta::wrap_meta(lua, inner, false, &SIGNAL)
+            })
+        });
+        f.add_meta_field_with("__newindex", |lua| {
+            crate::cmeta::cached(lua, "rs_signal_newindex", |lua| {
+                let inner = lua.create_function(|_, (_, key): (Value, String)| {
+                    Err::<(), _>(rt_err(format!("{key} is not a valid member of RBXScriptSignal")))
+                })?;
+                crate::cmeta::wrap_meta(lua, inner, false, &SIGNAL)
+            })
+        });
+        f.add_meta_field_with("__namecall", |lua| {
+            crate::cmeta::cached(lua, "rs_inst_signal_namecall", |lua| {
+                let dispatch = lua.create_function(
+                    |lua, (name_ptr, _this): (mlua::LightUserData, mlua::AnyUserData)| {
+                        let key = unsafe {
+                            std::ffi::CStr::from_ptr(name_ptr.0 as *const std::ffi::c_char)
+                                .to_string_lossy()
+                        };
+                        let key = key.split('\0').next().unwrap_or(&key);
+                        if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
+                            if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                                return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                            }
+                        }
+                        Ok(mlua::MultiValue::from_iter([
+                            Value::Boolean(false),
+                            Value::String(lua.create_string(format!(
+                                "{key} is not a valid member of RBXScriptSignal"
+                            ))?),
+                        ]))
+                    },
+                )?;
+                let fallback = crate::cmeta::simple_namecall(lua, dispatch, Some("RBXScriptSignal"))?;
+                unsafe extern "C-unwind" fn inst_signal_namecall_fast(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+                    use mlua::ffi;
+                    unsafe {
+                        let n = ffi::lua_gettop(l);
+                        if n == 2 && ffi::lua_type(l, 2) == ffi::LUA_TFUNCTION {
+                            let name = ffi::lua_namecallatom(l, std::ptr::null_mut());
+                            if !name.is_null() {
+                                let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
+                                let once = if bytes == b"Connect" || bytes == b"connect" {
+                                    Some(false)
+                                } else if bytes == b"Once" {
+                                    Some(true)
+                                } else {
+                                    None
+                                };
+                                if let Some(once) = once {
+                                    let p = ffi::lua_touserdatatagged(l, 1, SIGNAL_TAG) as *const LInstSignal;
+                                    if !p.is_null() {
+                                        let sig = p.read_unaligned();
+                                        let lua = Lua::get_or_init_from_ptr(l);
+                                        if sig.inst.is_some()
+                                            && crate::runtime::connect_signal_fast(lua, l, sig.inst, sig.name, once)
+                                        {
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+                        ffi::lua_insert(l, 1);
+                        ffi::lua_pcallyieldable(l, n, ffi::LUA_MULTRET, 0)
+                    }
+                }
+                unsafe extern "C-unwind" fn inst_signal_namecall_cont(
+                    l: *mut mlua::ffi::lua_State,
+                    status: std::ffi::c_int,
+                ) -> std::ffi::c_int {
+                    unsafe {
+                        if status != mlua::ffi::LUA_OK {
+                            mlua::ffi::lua_error(l);
+                        }
+                        mlua::ffi::lua_gettop(l)
+                    }
+                }
+                unsafe {
+                    lua.exec_raw::<mlua::Function>(fallback, |l| {
+                        mlua::ffi::lua_pushcclosurek(
+                            l,
+                            inst_signal_namecall_fast,
+                            std::ptr::null(),
+                            1,
+                            Some(inst_signal_namecall_cont),
+                        );
+                    })
+                }
+            })
+        });
+        f.add_meta_field_with("__eq", |lua| {
+            unsafe extern "C-unwind" fn inst_signal_eq(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+                use mlua::ffi;
+                unsafe {
+                    let pa = ffi::lua_touserdatatagged(l, 1, SIGNAL_TAG) as *const LInstSignal;
+                    let pb = ffi::lua_touserdatatagged(l, 2, SIGNAL_TAG) as *const LInstSignal;
+                    let eq = if !pa.is_null() && !pb.is_null() {
+                        let a = pa.read_unaligned();
+                        let b = pb.read_unaligned();
+                        a.inst == b.inst && a.name == b.name
+                    } else {
+                        false
+                    };
+                    ffi::lua_pushboolean(l, eq as _);
+                    1
+                }
+            }
+            unsafe {
+                lua.exec_raw::<mlua::Function>((), |l| {
+                    mlua::ffi::lua_pushcclosurek(l, inst_signal_eq, std::ptr::null(), 0, None);
+                })
+            }
+        });
+        f.add_meta_field_with("__tostring", |lua| {
+            unsafe extern "C-unwind" fn inst_signal_tostring(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+                use mlua::ffi;
+                unsafe {
+                    let p = ffi::lua_touserdatatagged(l, 1, SIGNAL_TAG) as *const LInstSignal;
+                    let raw = if !p.is_null() {
+                        let s = p.read_unaligned().name.as_str();
+                        if s.is_empty() { "Event" } else { s }
+                    } else {
+                        "Event"
+                    };
+                    let text = if let Some(prop) = raw.strip_prefix("Changed:") {
+                        format!("Signal {prop}Changed")
+                    } else {
+                        format!("Signal {raw}")
+                    };
+                    ffi::lua_pushlstring(l, text.as_ptr() as *const _, text.len());
+                    1
+                }
+            }
+            unsafe {
+                lua.exec_raw::<mlua::Function>((), |l| {
+                    mlua::ffi::lua_pushcclosurek(l, inst_signal_tostring, std::ptr::null(), 0, None);
+                })
+            }
+        });
+    }
+}
+
 pub fn install_font(lua: &Lua, g: &Table) -> LResult<()> {
     g.set(
         "__rs_set_signal_methods",
@@ -5778,7 +5975,7 @@ pub fn install_font(lua: &Lua, g: &Table) -> LResult<()> {
                 .ok()
                 .map(|t| rbx_dom_weak::ustr(&t))
                 .unwrap_or_default();
-            Ok(LSignal::inst_signal(r, uname))
+            Ok(LInstSignal { inst: r, name: uname })
         })?,
     )?;
     g.set(

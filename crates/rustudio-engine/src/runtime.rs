@@ -546,7 +546,7 @@ struct Timer {
     /// real elapsed time, so it agrees with os.clock across frame hitches
     /// (Play caps dt at mech::MAX_FRAME_DT, so time() lags the wall clock then).
     wall: Instant,
-    thread: Thread,
+    thread: SchedThread,
     args: Option<Vec<Value>>,
     legacy: bool,
     scheduled_step: u64,
@@ -579,6 +579,42 @@ enum ChildWaitTimeout {
     Invalid,
 }
 
+
+/// Thread handle stored in `Sched`: either a standard `mlua::Thread` or a
+/// zero-allocation raw `lua_State` anchored in registry table `"rs_sched_threads"`
+/// at integer index `slot` (eliminating `exec_raw_lua` + `mlua::Thread` ref/unref churn).
+enum SchedThread {
+    Handle(Thread),
+    Slot { state: *mut mlua::ffi::lua_State, slot: i32 },
+}
+
+impl SchedThread {
+    #[inline]
+    fn state(&self) -> *mut mlua::ffi::lua_State {
+        match self {
+            SchedThread::Handle(th) => th.state(),
+            SchedThread::Slot { state, .. } => *state,
+        }
+    }
+    #[inline]
+    fn ptr_usize(&self) -> usize {
+        self.state() as usize
+    }
+    #[inline]
+    fn slot(&self) -> Option<i32> {
+        match self {
+            SchedThread::Slot { slot, .. } => Some(*slot),
+            SchedThread::Handle(_) => None,
+        }
+    }
+    #[inline]
+    fn into_handle(self) -> Option<Thread> {
+        match self {
+            SchedThread::Handle(th) => Some(th),
+            SchedThread::Slot { .. } => None,
+        }
+    }
+}
 #[derive(Clone, Copy)]
 struct TimerHeapKey {
     at: f64,
@@ -611,35 +647,64 @@ struct Sched {
     /// Number of active legacy timers in `timer_map` or `ready`.
     legacy_count: usize,
     ready: VecDeque<(u64, Timer)>,
-    deferred: VecDeque<(u64, Thread, Vec<Value>)>,
-    /// O(1) active state lookup by thread pointer (`th.to_pointer() as usize`).
+    deferred: VecDeque<(u64, SchedThread, Vec<Value>)>,
+    /// O(1) active state lookup by thread pointer (`co as usize`).
     thread_states: rustc_hash::FxHashMap<usize, (&'static str, u64)>,
     /// Lazy tombstones for cancelled entries currently sitting in `ready` or `deferred`.
     cancelled: rustc_hash::FxHashSet<u64>,
+    /// Dense free-list of integer slots in registry table `"rs_sched_threads"`.
+    free_slots: Vec<i32>,
+    next_slot: i32,
     step: u64,
     /// WaitForChild calls still waiting (`ChildWait::id`).
     child_waits: HashSet<u64>,
     next_child_wait: u64,
 }
-
 // Public Windows Studio uses 0.1 / 60 seconds by default.
 // Studio turns that interval into a deadline for the legacy queue.
 const LEGACY_TIMER_BUDGET: Duration = Duration::from_nanos(1_666_667);
 
 impl Sched {
+    #[inline]
+    fn alloc_slot(&mut self) -> i32 {
+        if let Some(s) = self.free_slots.pop() {
+            s
+        } else {
+            self.next_slot += 1;
+            self.next_slot
+        }
+    }
+
+    #[inline]
+    fn free_slot(&mut self, slot: i32) {
+        self.free_slots.push(slot);
+    }
+
     fn schedule(&mut self, now: f64, delay: f64, thread: Thread, args: Option<Vec<Value>>, legacy: bool) {
-        self.schedule_with(now, delay, thread, args, legacy, None);
+        self.schedule_with_thread(now, delay, SchedThread::Handle(thread), args, legacy, None);
     }
 
-    fn schedule_child_wait(&mut self, now: f64, thread: Thread, cw: Box<ChildWait>) {
-        self.schedule_with(now, 0.0, thread, None, false, Some(cw));
-    }
-
-    fn schedule_with(
+    #[inline]
+    fn schedule_slot(
         &mut self,
         now: f64,
         delay: f64,
-        thread: Thread,
+        state: *mut mlua::ffi::lua_State,
+        slot: i32,
+        args: Option<Vec<Value>>,
+    ) {
+        self.schedule_with_thread(now, delay, SchedThread::Slot { state, slot }, args, false, None);
+    }
+
+    fn schedule_child_wait(&mut self, now: f64, thread: Thread, cw: Box<ChildWait>) {
+        self.schedule_with_thread(now, 0.0, SchedThread::Handle(thread), None, false, Some(cw));
+    }
+
+    fn schedule_with_thread(
+        &mut self,
+        now: f64,
+        delay: f64,
+        thread: SchedThread,
         args: Option<Vec<Value>>,
         legacy: bool,
         child_wait: Option<Box<ChildWait>>,
@@ -652,7 +717,7 @@ impl Sched {
             self.legacy_count += 1;
         } else if child_wait.is_none() {
             let st = if args.is_some() { "delayed" } else { "waiting" };
-            self.thread_states.insert(thread.to_pointer() as usize, (st, id));
+            self.thread_states.insert(thread.ptr_usize(), (st, id));
         }
         self.timer_map.insert(
             id,
@@ -674,7 +739,15 @@ impl Sched {
         self.next_id += 1;
         let id = self.next_id;
         self.thread_states.insert(thread.to_pointer() as usize, ("deferred", id));
-        self.deferred.push_back((id, thread, args));
+        self.deferred.push_back((id, SchedThread::Handle(thread), args));
+    }
+
+    #[inline]
+    fn push_deferred_slot(&mut self, state: *mut mlua::ffi::lua_State, slot: i32) {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.thread_states.insert(state as usize, ("deferred", id));
+        self.deferred.push_back((id, SchedThread::Slot { state, slot }, Vec::new()));
     }
 
     #[inline]
@@ -685,19 +758,23 @@ impl Sched {
         self.thread_states.get(&(th.to_pointer() as usize)).map(|(st, _)| *st)
     }
 
-    fn cancel_thread(&mut self, th: &Thread) {
+    fn cancel_thread(&mut self, th: &Thread) -> Option<i32> {
         let key = th.to_pointer() as usize;
+        let mut freed_slot = None;
         if let Some((_, id)) = self.thread_states.remove(&key) {
-            if self.timer_map.remove(&id).is_none() {
+            if let Some(t) = self.timer_map.remove(&id) {
+                freed_slot = t.thread.slot();
+                if self.timer_map.is_empty() {
+                    self.timer_heap.clear();
+                }
+            } else {
                 self.cancelled.insert(id);
-            } else if self.timer_map.is_empty() {
-                self.timer_heap.clear();
             }
         }
         if self.legacy_count > 0 {
             let mut removed_legacy = 0usize;
             self.timer_map.retain(|_, t| {
-                if t.legacy && t.thread == *th && t.child_wait.is_none() {
+                if t.legacy && t.thread.ptr_usize() == key && t.child_wait.is_none() {
                     removed_legacy += 1;
                     false
                 } else {
@@ -705,7 +782,7 @@ impl Sched {
                 }
             });
             for (id, t) in &self.ready {
-                if t.legacy && t.thread == *th && t.child_wait.is_none() {
+                if t.legacy && t.thread.ptr_usize() == key && t.child_wait.is_none() {
                     self.cancelled.insert(*id);
                 }
             }
@@ -714,23 +791,34 @@ impl Sched {
                 self.timer_heap.clear();
             }
         }
+        if let Some(slot) = freed_slot {
+            self.free_slot(slot);
+        }
+        freed_slot
     }
 
     /// Zero-allocation raw-pointer cancel when no legacy timers are pending.
-    /// Returns `true` if handled completely, `false` if legacy timers require full `Thread` check.
+    /// Returns `Some(freed_slot)` if handled completely, `None` if legacy timers require full check.
     #[inline]
-    fn cancel_thread_ptr(&mut self, key: usize) -> bool {
+    fn cancel_thread_ptr(&mut self, key: usize) -> Option<Option<i32>> {
         if self.legacy_count > 0 {
-            return false;
+            return None;
         }
+        let mut freed_slot = None;
         if let Some((_, id)) = self.thread_states.remove(&key) {
-            if self.timer_map.remove(&id).is_none() {
+            if let Some(t) = self.timer_map.remove(&id) {
+                freed_slot = t.thread.slot();
+                if let Some(slot) = freed_slot {
+                    self.free_slot(slot);
+                }
+                if self.timer_map.is_empty() {
+                    self.timer_heap.clear();
+                }
+            } else {
                 self.cancelled.insert(id);
-            } else if self.timer_map.is_empty() {
-                self.timer_heap.clear();
             }
         }
-        true
+        Some(freed_slot)
     }
 
     fn extract_due(&mut self, now: f64, realtime: bool) {
@@ -785,15 +873,19 @@ impl Sched {
             .sort_by(|(_, a), (_, b)| b.legacy.cmp(&a.legacy).then_with(|| a.at.total_cmp(&b.at)));
     }
 
-    fn pop_ready(&mut self) -> Option<(u64, Timer)> {
+    fn pop_ready(&mut self, freed_slots_out: &mut Vec<i32>) -> Option<(u64, Timer)> {
         while let Some((id, t)) = self.ready.pop_front() {
             if t.legacy {
                 self.legacy_count = self.legacy_count.saturating_sub(1);
             }
             if self.cancelled.remove(&id) {
+                if let Some(slot) = t.thread.slot() {
+                    self.free_slot(slot);
+                    freed_slots_out.push(slot);
+                }
                 continue;
             }
-            let key = t.thread.to_pointer() as usize;
+            let key = t.thread.ptr_usize();
             if self.thread_states.get(&key).is_some_and(|(_, eid)| *eid == id) {
                 self.thread_states.remove(&key);
             }
@@ -808,22 +900,26 @@ impl Sched {
             self.legacy_count += 1;
         } else if t.child_wait.is_none() {
             let st = if t.args.is_some() { "delayed" } else { "waiting" };
-            self.thread_states.insert(t.thread.to_pointer() as usize, (st, id));
+            self.thread_states.insert(t.thread.ptr_usize(), (st, id));
         }
         self.timer_map.insert(id, t);
         self.timer_heap.push(TimerHeapKey { at, id });
     }
 
-    fn drain_deferred(&mut self) -> Vec<(Thread, Vec<Value>)> {
+    fn drain_deferred(&mut self, freed_slots_out: &mut Vec<i32>) -> Vec<(SchedThread, Vec<Value>)> {
         if self.deferred.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(self.deferred.len());
         while let Some((id, th, args)) = self.deferred.pop_front() {
             if self.cancelled.remove(&id) {
+                if let Some(slot) = th.slot() {
+                    self.free_slot(slot);
+                    freed_slots_out.push(slot);
+                }
                 continue;
             }
-            let key = th.to_pointer() as usize;
+            let key = th.ptr_usize();
             if self.thread_states.get(&key).is_some_and(|(_, eid)| *eid == id) {
                 self.thread_states.remove(&key);
             }
@@ -847,6 +943,7 @@ impl Sched {
     }
 }
 
+#[derive(Clone)]
 struct Conn {
     id: u64,
     func: Function,
@@ -872,18 +969,18 @@ fn is_remote_event_signal(name: &str) -> bool {
 
 #[derive(Default)]
 struct Signals {
-    // (Fx hashing: every fire on a listened instance looks these up.)
-    conns: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), Vec<Conn>>,
+    // (Fx hashing + Arc CoW: every fire clones only an Arc instead of N Function handles.)
+    conns: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), std::sync::Arc<Vec<Conn>>>,
     waiters: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), Vec<(u64, Thread)>>,
     /// O(1) reverse map from waiting thread pointer to its signal key (for O(1) `task.cancel`).
     waiter_threads: rustc_hash::FxHashMap<usize, (Ref, rbx_dom_weak::Ustr)>,
     next_id: u64,
-    /// Monotonic counter bumped on every disconnect so multi-handler `deliver` skips O(N) live checks.
-    disconnect_gen: u64,
+    /// Monotonic counter bumped on every disconnect so multi-handler `deliver` skips O(N) live checks
+    /// with a single atomic load (zero AppData borrow inside handler loops).
+    disconnect_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Destroy disconnects these handlers from future fires. A queued
     /// AncestryChanged can still deliver through the last pre-Destroy sequence.
     destroyed_ancestry: rustc_hash::FxHashMap<Ref, (u64, Vec<Conn>)>,
-    /// Signal names indexed by instance so Destroy and GUI listener cleanup
     /// can look up handlers without walking the other instances' signals.
     conn_names: rustc_hash::FxHashMap<Ref, Vec<rbx_dom_weak::Ustr>>,
     /// Active and queued AncestryChanged handlers by their callback's script.
@@ -918,18 +1015,17 @@ impl Signals {
                     keys.remove(key);
                 }
             }
-            if keys.is_empty() {
-                self.script_connections.remove(&owner);
-            }
+            // Keep empty inner map to avoid repeated FxHashMap alloc/free churn on Connect/Disconnect loops.
         }
     }
 
     /// O(log N) removal of a single connection by monotonic `id` (zero heap allocation).
     fn remove_conn_by_id(&mut self, key: &(Ref, rbx_dom_weak::Ustr), id: u64) -> bool {
-        let Some(list) = self.conns.get_mut(key) else { return false };
-        let Ok(idx) = list.binary_search_by_key(&id, |c| c.id) else { return false };
+        let Some(arc) = self.conns.get_mut(key) else { return false };
+        let Ok(idx) = arc.binary_search_by_key(&id, |c| c.id) else { return false };
+        let list = std::sync::Arc::make_mut(arc);
         let owner = list.remove(idx).owner;
-        self.disconnect_gen = self.disconnect_gen.wrapping_add(1);
+        self.disconnect_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let became_empty = list.is_empty();
         if owner.is_some() {
             self.forget_connection(key, owner);
@@ -938,12 +1034,16 @@ impl Signals {
     }
 
     fn remove_connections(&mut self, key: &(Ref, rbx_dom_weak::Ustr), retired: bool, mut remove: impl FnMut(&Conn) -> bool) -> bool {
-        let list = if retired {
-            self.destroyed_ancestry.get_mut(&key.0).map(|(_, list)| list)
+        let list: &mut Vec<Conn> = if retired {
+            let Some((_, list)) = self.destroyed_ancestry.get_mut(&key.0) else { return false };
+            list
         } else {
-            self.conns.get_mut(key)
+            let Some(arc) = self.conns.get_mut(key) else { return false };
+            if !arc.iter().any(&mut remove) {
+                return false;
+            }
+            std::sync::Arc::make_mut(arc)
         };
-        let Some(list) = list else { return false };
         let before = list.len();
         let mut owners = Vec::new();
         list.retain(|conn| {
@@ -956,7 +1056,7 @@ impl Signals {
             false
         });
         if list.len() != before {
-            self.disconnect_gen = self.disconnect_gen.wrapping_add(1);
+            self.disconnect_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let became_empty = before != 0 && list.is_empty();
         for owner in owners {
@@ -2685,8 +2785,8 @@ fn class_watch_hits(w: &mut World, d: Ref) -> Vec<usize> {
 fn signal(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Value> {
     // A new signal object on every read, as Studio's (Studio probes
     // RBXScriptSignal.values: two reads are `==` but not rawequal).
-    // Instance signals store `(Ref, Ustr)` directly with zero Lua table allocations.
-    Ok(Value::UserData(lua.create_userdata(crate::ltypes::LSignal::inst_signal(r, ustr(name)))?))
+    // Inline tagged 16-byte userdata: zero Lua table allocs, zero heap box, zero Drop.
+    Ok(Value::UserData(lua.create_userdata(crate::ltypes::LInstSignal { inst: r, name: ustr(name) })?))
 }
 
 /// `inst.key` from a script (the Instance `__index`): the capability
@@ -6031,22 +6131,17 @@ pub fn running_script(lua: &Lua) -> Option<Ref> {
 
 /// A task's entry function precedes its first Lua stack frame. debug.info
 /// on a task.delay or task.defer thread therefore sees no script until it runs.
-fn unstarted_script(lua: &Lua, th: &Thread) -> Option<Ref> {
-    if th.status() != ThreadStatus::Resumable {
-        return None;
-    }
-    // SAFETY: the live Thread belongs to this Lua VM. A new Luau coroutine
+fn unstarted_script_state(thread: *mut mlua::ffi::lua_State) -> Option<Ref> {
+    // SAFETY: `thread` is a live Luau coroutine of this VM. A new Luau coroutine
     // has status OK and keeps its entry function in the first stack slot.
-    let function = unsafe {
-        let thread = th.state();
+    unsafe {
         if mlua::ffi::lua_status(thread) != mlua::ffi::LUA_OK
             || mlua::ffi::lua_type(thread, 1) != mlua::ffi::LUA_TFUNCTION
         {
             return None;
         }
-        lua.exec_raw::<Function>((), |state| mlua::ffi::lua_xpush(thread, state, 1)).ok()?
-    };
-    script_of_function(&function)
+        script_of_function_at(thread, 1)
+    }
 }
 
 /// A running Script / LocalScript is disabled: it ends, as in Roblox. Its
@@ -6068,15 +6163,18 @@ fn stop_script(lua: &Lua, r: Ref) {
 /// on its script ref (ModuleScripts included: a thread spawned or connected by
 /// a Script through a ModuleScript carries that Script as its thread owner,
 /// and a thread yielding inside a required module also has its caller below).
-fn thread_runs(lua: &Lua, th: &Thread, mut pred: impl FnMut(Ref) -> bool) -> bool {
-    if security::thread_script(lua, th).is_some_and(&mut pred) {
+fn thread_runs(lua: &Lua, th: &Thread, pred: impl FnMut(Ref) -> bool) -> bool {
+    thread_runs_state(lua, th.state(), pred)
+}
+
+fn thread_runs_state(lua: &Lua, thread: *mut mlua::ffi::lua_State, mut pred: impl FnMut(Ref) -> bool) -> bool {
+    if unsafe { security::script_of_state(lua, thread) }.is_some_and(&mut pred) {
         return true;
     }
     use mlua::ffi;
     // Inspect the suspended stack directly. Calling debug.info, converting its
     // result into a Function and looking up its environment for every frame
     // dominated teardown in clients with many unrelated waiting scripts.
-    let thread = th.state();
     let owners = unsafe {
         // Both states belong to this Lua VM. Protect stack growth just as
         // Luau's debug.info does for inspection of another coroutine.
@@ -6111,13 +6209,17 @@ fn thread_runs(lua: &Lua, th: &Thread, mut pred: impl FnMut(Ref) -> bool) -> boo
         })
     }
     .unwrap_or_default();
-    owners.iter().filter_map(opt_inst).any(&mut pred) || unstarted_script(lua, th).is_some_and(pred)
+    owners.iter().filter_map(opt_inst).any(&mut pred) || unstarted_script_state(thread).is_some_and(pred)
 }
 
 /// Whether any Lua frame of a suspended thread runs code of one of `set`'s
 /// scripts.
 fn thread_runs_any(lua: &Lua, th: &Thread, set: &HashSet<Ref>) -> bool {
     thread_runs(lua, th, |r| set.contains(&r))
+}
+
+fn thread_runs_any_state(lua: &Lua, thread: *mut mlua::ffi::lua_State, set: &HashSet<Ref>) -> bool {
+    thread_runs_state(lua, thread, |r| set.contains(&r))
 }
 
 /// Ends every thread and connection running code of `set`'s scripts,
@@ -6171,7 +6273,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
     for r in changed {
         prune_listener(lua, r);
     }
-    retain_scheduled(lua, |th| !thread_runs_any(lua, th, set));
+    retain_scheduled_states(lua, |co| !thread_runs_any_state(lua, co, set));
     retain_invokes(lua, |th| !thread_runs_any(lua, th, set));
     // Disconnect Lua-side signals (LuaSignal: InputObject.Changed /
     // GetPropertyChangedSignal) owned by any stopped script.
@@ -6200,7 +6302,18 @@ fn retain_invokes(lua: &Lua, mut keep: impl FnMut(&Thread) -> bool) {
     }
 }
 
-fn retain_scheduled(lua: &Lua, mut keep: impl FnMut(&Thread) -> bool) {
+fn clear_sched_slots(lua: &Lua, slots: &[i32]) {
+    if slots.is_empty() {
+        return;
+    }
+    if let Ok(tbl) = lua.named_registry_value::<Table>("rs_sched_threads") {
+        for &slot in slots {
+            let _ = tbl.raw_set(slot, Value::Nil);
+        }
+    }
+}
+
+fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_State) -> bool) {
     let (mut timer_map, mut ready, mut deferred) = match lua.app_data_mut::<Sched>() {
         Some(mut s) => {
             s.timer_heap.clear();
@@ -6215,10 +6328,42 @@ fn retain_scheduled(lua: &Lua, mut keep: impl FnMut(&Thread) -> bool) {
         }
         None => return,
     };
-    timer_map.retain(|_, t| keep(&t.thread));
-    ready.retain(|(_, t)| keep(&t.thread));
-    deferred.retain(|(_, th, _)| keep(th));
+    let mut freed_slots = Vec::new();
+    timer_map.retain(|_, t| {
+        if keep(t.thread.state()) {
+            true
+        } else {
+            if let Some(slot) = t.thread.slot() {
+                freed_slots.push(slot);
+            }
+            false
+        }
+    });
+    ready.retain(|(_, t)| {
+        if keep(t.thread.state()) {
+            true
+        } else {
+            if let Some(slot) = t.thread.slot() {
+                freed_slots.push(slot);
+            }
+            false
+        }
+    });
+    deferred.retain(|(_, th, _)| {
+        if keep(th.state()) {
+            true
+        } else {
+            if let Some(slot) = th.slot() {
+                freed_slots.push(slot);
+            }
+            false
+        }
+    });
+    clear_sched_slots(lua, &freed_slots);
     if let Some(mut s) = lua.app_data_mut::<Sched>() {
+        for slot in freed_slots {
+            s.free_slot(slot);
+        }
         let mut new_timers = std::mem::take(&mut s.timer_map);
         let mut new_ready = std::mem::take(&mut s.ready);
         let mut new_deferred = std::mem::take(&mut s.deferred);
@@ -6234,7 +6379,7 @@ fn retain_scheduled(lua: &Lua, mut keep: impl FnMut(&Thread) -> bool) {
                 s.legacy_count += 1;
             } else if t.child_wait.is_none() {
                 let st = if t.args.is_some() { "delayed" } else { "waiting" };
-                s.thread_states.insert(t.thread.to_pointer() as usize, (st, id));
+                s.thread_states.insert(t.thread.ptr_usize(), (st, id));
             }
         }
         for (id, t) in &ready {
@@ -6242,17 +6387,18 @@ fn retain_scheduled(lua: &Lua, mut keep: impl FnMut(&Thread) -> bool) {
                 s.legacy_count += 1;
             } else if t.child_wait.is_none() {
                 let st = if t.args.is_some() { "delayed" } else { "waiting" };
-                s.thread_states.insert(t.thread.to_pointer() as usize, (st, *id));
+                s.thread_states.insert(t.thread.ptr_usize(), (st, *id));
             }
         }
         for (id, th, _) in &deferred {
-            s.thread_states.insert(th.to_pointer() as usize, ("deferred", *id));
+            s.thread_states.insert(th.ptr_usize(), ("deferred", *id));
         }
         s.timer_map = timer_map;
         s.ready = ready;
         s.deferred = deferred;
     }
 }
+
 
 /// Whether a script is enabled: not Disabled (and no saved Enabled false).
 fn script_enabled_here(lua: &Lua, r: Ref) -> mlua::Result<bool> {
@@ -7216,7 +7362,8 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                     return true;
                 }
                 let key = (x, name);
-                if let Some(v) = s.conns.remove(&key) {
+                if let Some(arc) = s.conns.remove(&key) {
+                    let v = std::sync::Arc::unwrap_or_clone(arc);
                     if name == ancestry && !v.is_empty() {
                         if let Some((_, old)) = s.destroyed_ancestry.insert(x, (cutoff, v)) {
                             for conn in old {
@@ -8684,6 +8831,12 @@ fn lock_bridge(lua: &Lua) -> mlua::Result<()> {
     bind_inline_tag::<LObj>(lua, &obj_sample, crate::ltypes::OBJ_TAG)?;
     let conn_sample = lua.create_userdata(LConn { key: (Ref::none(), rbx_dom_weak::Ustr::default()), id: 0 })?;
     bind_inline_tag::<LConn>(lua, &conn_sample, crate::ltypes::CONN_TAG)?;
+    let inst_sig_sample = lua.create_userdata(crate::ltypes::LInstSignal {
+        inst: Ref::none(),
+        name: rbx_dom_weak::Ustr::default(),
+    })?;
+    bind_inline_tag::<crate::ltypes::LInstSignal>(lua, &inst_sig_sample, crate::ltypes::SIGNAL_TAG)?;
+    lua.register_inline_userdata_alias::<crate::ltypes::LSignal>(crate::ltypes::SIGNAL_TAG);
     let sig: AnyUserData = lua
         .globals()
         .get::<Function>("__rs_make_signal")?
@@ -9354,7 +9507,98 @@ impl Runtime {
                 }
                 inst_value(lua, r)
             })?;
-        inst.set("new", crate::cmeta::wrap_named(lua, "new", inst_new)?)?;
+        let inst_new_wrap = crate::cmeta::wrap_named(lua, "new", inst_new)?;
+        unsafe extern "C-unwind" fn inst_new_fast(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+            use mlua::ffi;
+            unsafe {
+                let n = ffi::lua_gettop(l);
+                if n == 1 && ffi::lua_type(l, 1) == ffi::LUA_TSTRING && !in_simulation() {
+                    let mut len = 0usize;
+                    let p = ffi::lua_tolstring(l, 1, &mut len);
+                    if !p.is_null() {
+                        if let Ok(raw_cls) = std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)) {
+                            let class = raw_cls.split('\0').next().unwrap_or(raw_cls);
+                            if !matches!(class, "RealtimeMedia" | "Player" | "NetworkClient")
+                                && doc::is_script_creatable(class)
+                            {
+                                let lua = Lua::get_or_init_from_ptr(l);
+                                let created = lua.with_app_data_mut::<World, _>(|w| {
+                                    if w.authority.server {
+                                        return None;
+                                    }
+                                    let r = w.dm().dom.insert(
+                                        Ref::none(),
+                                        InstanceBuilder::new(class).with_name(doc::default_instance_name(class)),
+                                    );
+                                    w.structure_changed = true;
+                                    Some((r, ustr(class)))
+                                }).flatten();
+                                if let Some((r, class_u)) = created {
+                                    if ffi::lua_mainthread(l) != l {
+                                        let _ = lua.with_current_state(l, || {
+                                            let _ = domains::assets_cloud::scene::track_instance(lua, r);
+                                        });
+                                    }
+                                    let slot = lua.with_app_data_mut::<Cache, _>(|c| {
+                                        c.next_slot += 1;
+                                        let slot = c.next_slot;
+                                        c.slots.insert(r, slot);
+                                        c.fresh.push(r);
+                                        slot
+                                    });
+                                    if let Some(slot) = slot {
+                                        if ffi::lua_type(l, ffi::lua_upvalueindex(2)) == ffi::LUA_TTABLE
+                                            && ffi::lua_checkstack(l, 2) != 0
+                                        {
+                                            let ud = ffi::lua_newuserdatataggedwithmetatable(
+                                                l,
+                                                std::mem::size_of::<LInst>(),
+                                                crate::ltypes::INST_TAG,
+                                            ) as *mut LInst;
+                                            ud.write_unaligned(LInst(r, class_u));
+                                            ffi::lua_pushvalue(l, -1);
+                                            ffi::lua_rawseti(l, ffi::lua_upvalueindex(2), slot as _);
+                                            return 1;
+                                        }
+                                    }
+                                    if let Ok(v) = inst_value(lua, r) {
+                                        let pushed = lua.exec_raw_lua(|raw| {
+                                            let cur = raw.state();
+                                            if raw.push_value(&v).is_ok() {
+                                                if cur != l {
+                                                    ffi::lua_xmove(cur, l, 1);
+                                                }
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                        if pushed {
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+                ffi::lua_insert(l, 1);
+                ffi::lua_call(l, n, ffi::LUA_MULTRET);
+                ffi::lua_gettop(l)
+            }
+        }
+        let weak_uv: Value = lua
+            .app_data_ref::<Cache>()
+            .and_then(|c| c.weak.clone())
+            .map(Value::Table)
+            .unwrap_or(Value::Nil);
+        let inst_new_fn = unsafe {
+            lua.exec_raw::<Function>((inst_new_wrap, weak_uv), |l| {
+                mlua::ffi::lua_pushcclosurek(l, inst_new_fast, c"new".as_ptr(), 2, None);
+            })?
+        };
+        inst.set("new", inst_new_fn)?;
         // Instance.fromExisting(x): a new instance of x's class with x's
         // properties (not its children), parentless (Studio: Name and
         // values kept, Parent nil).
@@ -9520,6 +9764,8 @@ impl Runtime {
             sched(lua)?.push_deferred(th.clone(), it.collect());
             Ok(th)
         })?;
+        let sched_threads = lua.create_table()?;
+        lua.set_named_registry_value("rs_sched_threads", sched_threads.clone())?;
         let task_defer_wrap = crate::cmeta::wrap_named(lua, "defer", task_defer)?;
         unsafe extern "C-unwind" fn task_defer_fast(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
             use mlua::ffi;
@@ -9530,27 +9776,18 @@ impl Runtime {
                     && !crate::script_profiler::on()
                 {
                     ffi::luaL_checkstack(l, 3, std::ptr::null());
+                    let lua = Lua::get_or_init_from_ptr(l);
                     let co = ffi::lua_newthread(l);
                     ffi::lua_xpush(l, co, 1);
-                    let lua = Lua::get_or_init_from_ptr(l);
-                    let th_opt = lua.exec_raw_lua(|raw| {
-                        let cur = raw.state();
-                        if cur == l {
-                            raw.rs_stack_value(-1).ok()
-                        } else {
-                            ffi::lua_xpush(l, cur, -1);
-                            let v = raw.rs_stack_value(-1).ok();
-                            ffi::lua_pop(cur, 1);
-                            v
-                        }
+                    let slot = lua.with_app_data_mut::<Sched, _>(|s| {
+                        let slot = s.alloc_slot();
+                        s.push_deferred_slot(co, slot);
+                        slot
                     });
-                    if let Some(Value::Thread(th)) = th_opt {
-                        let pushed = lua.with_app_data_mut::<Sched, _>(|s| {
-                            s.push_deferred(th, Vec::new());
-                        });
-                        if pushed.is_some() {
-                            return 1;
-                        }
+                    if let Some(slot) = slot {
+                        ffi::lua_pushvalue(l, -1);
+                        ffi::lua_rawseti(l, ffi::lua_upvalueindex(2), slot as _);
+                        return 1;
                     }
                     ffi::lua_pop(l, 1);
                 }
@@ -9561,8 +9798,8 @@ impl Runtime {
             }
         }
         let task_defer_fn = unsafe {
-            lua.exec_raw::<Function>(task_defer_wrap, |l| {
-                mlua::ffi::lua_pushcclosurek(l, task_defer_fast, c"defer".as_ptr(), 1, None);
+            lua.exec_raw::<Function>((task_defer_wrap, sched_threads.clone()), |l| {
+                mlua::ffi::lua_pushcclosurek(l, task_defer_fast, c"defer".as_ptr(), 2, None);
             })?
         };
         task.set("defer", task_defer_fn)?;
@@ -9606,24 +9843,15 @@ impl Runtime {
                         ffi::luaL_checkstack(l, 3, std::ptr::null());
                         let co = ffi::lua_newthread(l);
                         ffi::lua_xpush(l, co, 2);
-                        let th_opt = lua.exec_raw_lua(|raw| {
-                            let cur = raw.state();
-                            if cur == l {
-                                raw.rs_stack_value(-1).ok()
-                            } else {
-                                ffi::lua_xpush(l, cur, -1);
-                                let v = raw.rs_stack_value(-1).ok();
-                                ffi::lua_pop(cur, 1);
-                                v
-                            }
+                        let slot = lua.with_app_data_mut::<Sched, _>(|s| {
+                            let slot = s.alloc_slot();
+                            s.schedule_slot(now, t, co, slot, Some(Vec::new()));
+                            slot
                         });
-                        if let Some(Value::Thread(th)) = th_opt {
-                            let pushed = lua.with_app_data_mut::<Sched, _>(|s| {
-                                s.schedule(now, t, th, Some(Vec::new()), false);
-                            });
-                            if pushed.is_some() {
-                                return 1;
-                            }
+                        if let Some(slot) = slot {
+                            ffi::lua_pushvalue(l, -1);
+                            ffi::lua_rawseti(l, ffi::lua_upvalueindex(2), slot as _);
+                            return 1;
                         }
                         ffi::lua_pop(l, 1);
                     }
@@ -9635,16 +9863,19 @@ impl Runtime {
             }
         }
         let task_delay_fn = unsafe {
-            lua.exec_raw::<Function>(task_delay_wrap, |l| {
-                mlua::ffi::lua_pushcclosurek(l, task_delay_fast, c"delay".as_ptr(), 1, None);
+            lua.exec_raw::<Function>((task_delay_wrap, sched_threads.clone()), |l| {
+                mlua::ffi::lua_pushcclosurek(l, task_delay_fast, c"delay".as_ptr(), 2, None);
             })?
         };
         task.set("delay", task_delay_fn)?;
         let close: Function = g.get::<Table>("coroutine")?.get("close")?;
         let task_cancel_inner = lua.create_function(move |lua, th: Thread| {
-            {
+            let freed_slot = {
                 let mut s = sched(lua)?;
-                s.cancel_thread(&th);
+                s.cancel_thread(&th)
+            };
+            if let Some(slot) = freed_slot {
+                clear_sched_slots(lua, &[slot]);
             }
             let mut changed_ref = None;
             if let Ok(mut sigs) = signals(lua) {
@@ -9708,10 +9939,11 @@ impl Runtime {
                         && no_invoke
                         && (st == ffi::LUA_COSUS || st == ffi::LUA_COFIN || st == ffi::LUA_COERR)
                     {
-                        let ok = lua
-                            .with_app_data_mut::<Sched, _>(|s| s.cancel_thread_ptr(tptr))
-                            .unwrap_or(false);
-                        if ok {
+                        if let Some(Some(freed_slot)) = lua.with_app_data_mut::<Sched, _>(|s| s.cancel_thread_ptr(tptr)) {
+                            if let Some(slot) = freed_slot {
+                                ffi::lua_pushnil(l);
+                                ffi::lua_rawseti(l, ffi::lua_upvalueindex(2), slot as _);
+                            }
                             ffi::lua_resetthread(co);
                             return 0;
                         }
@@ -9724,8 +9956,8 @@ impl Runtime {
             }
         }
         let task_cancel_fn = unsafe {
-            lua.exec_raw::<Function>(task_cancel_wrap, |l| {
-                mlua::ffi::lua_pushcclosurek(l, task_cancel_fast, c"cancel".as_ptr(), 1, None);
+            lua.exec_raw::<Function>((task_cancel_wrap, sched_threads.clone()), |l| {
+                mlua::ffi::lua_pushcclosurek(l, task_cancel_fast, c"cancel".as_ptr(), 2, None);
             })?
         };
         task.set("cancel", task_cancel_fn)?;
@@ -9928,7 +10160,8 @@ impl Runtime {
                     s.next_id += 1;
                     let id = s.next_id;
                     let key = (inst.0, uname);
-                    let list = s.conns.entry(key).or_default();
+                    let arc = s.conns.entry(key).or_default();
+                    let list = std::sync::Arc::make_mut(arc);
                     let first = list.is_empty();
                     let is_eng = security::is_engine_function(&f);
                     let f_script = if is_eng { None } else { script_of_function(&f) };
@@ -10056,6 +10289,84 @@ impl Runtime {
         // prelude's Lua shims stay for anything that calls them directly.
         let _ = (inst_index, inst_newindex);
         let _ = wrap;
+        // Pure-C yieldable `task.wait(t?)`: skips Lua wrapper, coroutine.running(),
+        // cmeta::wrap, and mlua::Thread allocation; falls back to Lua `task.wait` on error.
+        {
+            let task_tbl: Table = g.get("task")?;
+            let lua_task_wait: Function = task_tbl.get("wait")?;
+            let sched_tbl: Table = lua.named_registry_value("rs_sched_threads")?;
+            unsafe extern "C-unwind" fn task_wait_fast(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+                use mlua::ffi;
+                unsafe {
+                    let n = ffi::lua_gettop(l);
+                    let t_opt = if n == 0 || ffi::lua_type(l, 1) == ffi::LUA_TNIL {
+                        Some(0.0)
+                    } else if ffi::lua_type(l, 1) == ffi::LUA_TNUMBER {
+                        Some(ffi::lua_tonumber(l, 1))
+                    } else {
+                        None
+                    };
+                    if let Some(t) = t_opt {
+                        if ffi::lua_isyieldable(l) != 0 && !crate::script_profiler::on() {
+                            let lua = Lua::get_or_init_from_ptr(l);
+                            let tptr = l as usize;
+                            let already = lua
+                                .with_app_data_ref::<Sched, _>(|s| {
+                                    !s.thread_states.is_empty() && s.thread_states.contains_key(&tptr)
+                                })
+                                .unwrap_or(true);
+                            if !already {
+                                if let Some(now) = lua.with_app_data_ref::<World, _>(|w| w.time) {
+                                    let slot = lua.with_app_data_mut::<Sched, _>(|s| {
+                                        let slot = s.alloc_slot();
+                                        s.schedule_slot(now, t, l, slot, None);
+                                        slot
+                                    });
+                                    if let Some(slot) = slot {
+                                        ffi::luaL_checkstack(l, 2, std::ptr::null());
+                                        ffi::lua_pushthread(l);
+                                        ffi::lua_rawseti(l, ffi::lua_upvalueindex(2), slot as _);
+                                        ffi::lua_settop(l, 0);
+                                        lua.with_app_data_mut::<ProfileDepth, _>(|p| {
+                                            if !p.0.is_empty() {
+                                                p.0.remove(&tptr);
+                                            }
+                                        });
+                                        return ffi::lua_yield(l, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+                    ffi::lua_insert(l, 1);
+                    ffi::lua_pcallyieldable(l, n, ffi::LUA_MULTRET, 0)
+                }
+            }
+            unsafe extern "C-unwind" fn task_wait_cont(
+                l: *mut mlua::ffi::lua_State,
+                status: std::ffi::c_int,
+            ) -> std::ffi::c_int {
+                unsafe {
+                    if status != mlua::ffi::LUA_OK {
+                        mlua::ffi::lua_error(l);
+                    }
+                    mlua::ffi::lua_gettop(l)
+                }
+            }
+            let fast_wait = unsafe {
+                lua.exec_raw::<Function>((lua_task_wait, sched_tbl), |l| {
+                    mlua::ffi::lua_pushcclosurek(
+                        l,
+                        task_wait_fast,
+                        c"wait".as_ptr(),
+                        2,
+                        Some(task_wait_cont),
+                    );
+                })?
+            };
+            task_tbl.raw_set("wait", fast_wait)?;
+        }
         use crate::cmeta::INSTANCE;
 
 // ------------------------------------------ require-by-string .config aliases
@@ -11428,8 +11739,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             if let Some(names) = s.conn_names.remove(&m) {
                 for name in names {
                     let key = (m, name);
-                    if let Some(v) = s.conns.remove(&key) {
-                        for conn in v {
+                    if let Some(arc) = s.conns.remove(&key) {
+                        for conn in arc.iter() {
                             s.forget_connection(&key, conn.owner);
                         }
                     }
@@ -11499,38 +11810,181 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
         let started = Instant::now();
         let budgeted = !fixed_step && !rustudio_core::sim_clock::on();
-        while let Some((tid, t)) = sched(lua).ok().and_then(|mut s| s.pop_ready()) {
-            if t.legacy && budgeted && started.elapsed() >= LEGACY_TIMER_BUDGET {
-                // Keep the rest for the next frame. Modern tasks are
-                // in the same ready list, so cancellation can still see them.
-                if let Ok(mut s) = sched(lua) {
-                    s.push_back_timer(tid, t);
-                    while s.ready.front().is_some_and(|(_, t)| t.legacy) {
-                        if let Some((nid, next)) = s.pop_ready() {
-                            s.push_back_timer(nid, next);
+        let wall_now = if fixed_step { started } else { rustudio_core::sim_clock::now() };
+        let fast_resume = !rustudio_core::bench::lua_prof_on()
+            && !crate::script_profiler::on()
+            && !rustudio_core::bench::hitch_on();
+        let outermost = if fast_resume { begin_budget(lua) } else { false };
+        let mut freed_slots = Vec::new();
+        let sched_tbl = lua.named_registry_value::<Table>("rs_sched_threads").ok();
+        if fast_resume {
+            let mut done_slots: Vec<i32> = Vec::new();
+            let mut slow_one: Option<(u64, Timer)> = None;
+            loop {
+                let mut batch_errors: Vec<(*mut mlua::ffi::lua_State, mlua::Error)> = Vec::new();
+                unsafe {
+                    lua.exec_raw_lua(|raw| {
+                        use mlua::ffi;
+                        let cur = raw.state();
+                        let has_tbl = sched_tbl.as_ref().is_some_and(|t| raw.push(t).is_ok());
+                        let tbl_idx = if has_tbl { ffi::lua_gettop(cur) } else { 0 };
+                        while let Some((tid, t)) = lua
+                            .with_app_data_mut::<Sched, _>(|s| s.pop_ready(&mut freed_slots))
+                            .flatten()
+                        {
+                            if t.legacy || t.child_wait.is_some() || !t.args.as_ref().is_none_or(|a| a.is_empty()) {
+                                slow_one = Some((tid, t));
+                                break;
+                            }
+                            let co = t.thread.state();
+                            let slot_opt = t.thread.slot();
+                            let wait_elapsed = if t.args.is_none() {
+                                let real = if fixed_step {
+                                    0.0
+                                } else {
+                                    wall_now.saturating_duration_since(t.wall).as_secs_f64()
+                                };
+                                Some((now - t.started).max(real))
+                            } else {
+                                None
+                            };
+                            let cs = ffi::lua_costatus(cur, co);
+                            if cs == ffi::LUA_COSUS {
+                                let nargs = if let Some(el) = wait_elapsed {
+                                    ffi::luaL_checkstack(co, 2, std::ptr::null());
+                                    ffi::lua_pushnumber(co, el);
+                                    1
+                                } else {
+                                    0
+                                };
+                                let mut nres: std::ffi::c_int = 0;
+                                let st = ffi::lua_resume(co, cur, nargs, &mut nres);
+                                if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+                                    ffi::lua_settop(co, 0);
+                                } else {
+                                    batch_errors.push((co, raw.rs_pop_error(co, st)));
+                                }
+                            } else if matches!(cs, ffi::LUA_CONOR | ffi::LUA_CORUN | ffi::LUA_COERR) {
+                                batch_errors.push((
+                                    co,
+                                    mlua::Error::RuntimeError("cannot resume non-suspended coroutine".into()),
+                                ));
+                            }
+                            if let Some(slot) = slot_opt {
+                                if has_tbl {
+                                    ffi::lua_pushnil(cur);
+                                    ffi::lua_rawseti(cur, tbl_idx, slot as _);
+                                }
+                                done_slots.push(slot);
+                            }
+                        }
+                        if has_tbl {
+                            ffi::lua_pop(cur, 1);
+                        }
+                    });
+                }
+                if !done_slots.is_empty() {
+                    unsafe {
+                        lua.with_app_data_mut::<Sched, _>(|s| {
+                            for slot in done_slots.drain(..) {
+                                s.free_slot(slot);
+                            }
+                        });
+                    }
+                }
+                for (co, err) in batch_errors {
+                    report_frames(lua, &err, thread_frames_state(lua, co));
+                }
+                let Some((tid, t)) = slow_one.take() else { break };
+                if t.legacy && budgeted && started.elapsed() >= LEGACY_TIMER_BUDGET {
+                    if let Ok(mut s) = sched(lua) {
+                        s.push_back_timer(tid, t);
+                        while s.ready.front().is_some_and(|(_, t)| t.legacy) {
+                            if let Some((nid, next)) = s.pop_ready(&mut freed_slots) {
+                                s.push_back_timer(nid, next);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(cw) = t.child_wait {
+                    if let Some(th) = t.thread.into_handle() {
+                        child_wait_tick(lua, th, cw);
+                    }
+                    continue;
+                }
+                let args = t.args.unwrap_or_else(|| {
+                    let real = if fixed_step {
+                        0.0
+                    } else {
+                        wall_now.saturating_duration_since(t.wall).as_secs_f64()
+                    };
+                    vec![Value::Number((now - t.started).max(real))]
+                });
+                match t.thread {
+                    SchedThread::Handle(th) => resume_thread_timed(lua, &th, args),
+                    SchedThread::Slot { state: co, slot } => {
+                        resume_state(lua, co, args);
+                        if let Some(tbl) = &sched_tbl {
+                            let _ = tbl.raw_set(slot, Value::Nil);
+                        }
+                        if let Ok(mut s) = sched(lua) {
+                            s.free_slot(slot);
                         }
                     }
                 }
-                continue;
             }
-            if let Some(cw) = t.child_wait {
-                child_wait_tick(lua, t.thread, cw);
-                continue;
-            }
-            let args = t
-                .args
-                .unwrap_or_else(|| {
-                    // (RUSTUDIO_FIXED_DT runs: game time only; the wall clock would make
-                    // the result depend on the machine's load. --fixed-dt: its simulated clock.)
-                    let real = if fixed_step { 0.0 } else { rustudio_core::sim_clock::since(t.wall).as_secs_f64() };
+        } else {
+            while let Some((tid, t)) = sched(lua).ok().and_then(|mut s| s.pop_ready(&mut freed_slots)) {
+                if t.legacy && budgeted && started.elapsed() >= LEGACY_TIMER_BUDGET {
+                    if let Ok(mut s) = sched(lua) {
+                        s.push_back_timer(tid, t);
+                        while s.ready.front().is_some_and(|(_, t)| t.legacy) {
+                            if let Some((nid, next)) = s.pop_ready(&mut freed_slots) {
+                                s.push_back_timer(nid, next);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(cw) = t.child_wait {
+                    if let Some(th) = t.thread.into_handle() {
+                        child_wait_tick(lua, th, cw);
+                    }
+                    continue;
+                }
+                let args = t.args.unwrap_or_else(|| {
+                    let real = if fixed_step {
+                        0.0
+                    } else {
+                        wall_now.saturating_duration_since(t.wall).as_secs_f64()
+                    };
                     vec![Value::Number((now - t.started).max(real))]
                 });
-            crate::script_profiler::with_entry(
-                crate::script_profiler::EntryKind::Timer,
-                || (None, None),
-                || resume_thread_timed(lua, &t.thread, args),
-            );
+                match t.thread {
+                    SchedThread::Handle(th) => {
+                        crate::script_profiler::with_entry(
+                            crate::script_profiler::EntryKind::Timer,
+                            || (None, None),
+                            || resume_thread_timed(lua, &th, args),
+                        );
+                    }
+                    SchedThread::Slot { state: co, slot } => {
+                        resume_state(lua, co, args);
+                        if let Some(tbl) = &sched_tbl {
+                            let _ = tbl.raw_set(slot, Value::Nil);
+                        }
+                        if let Ok(mut s) = sched(lua) {
+                            s.free_slot(slot);
+                        }
+                    }
+                }
+            }
         }
+        if outermost {
+            end_budget(lua);
+        }
+        clear_sched_slots(lua, &freed_slots);
         drop(_st);
         let _s2 = rustudio_core::bench::scope("rt_dispatch2");
         self.dispatch_rounds(1);
@@ -11709,8 +12163,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 let Some(names) = s.conn_names.remove(&r) else { continue };
                 for name in names {
                     let key = (r, name);
-                    for conn in s.conns.remove(&key).into_iter().flatten() {
-                        s.forget_connection(&key, conn.owner);
+                    if let Some(arc) = s.conns.remove(&key) {
+                        for conn in arc.iter() {
+                            s.forget_connection(&key, conn.owner);
+                        }
                     }
                 }
             }
@@ -11852,9 +12308,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     }
                 }
             }
-            let deferred: Vec<(Thread, Vec<Value>)> = sched(lua)
-                .map(|mut s| s.drain_deferred())
+            let mut freed_slots = Vec::new();
+            let deferred: Vec<(SchedThread, Vec<Value>)> = sched(lua)
+                .map(|mut s| s.drain_deferred(&mut freed_slots))
                 .unwrap_or_default();
+            clear_sched_slots(lua, &freed_slots);
             // Fires made outside any script call (engine steps, input) that
             // the place runs immediately: run them first, at this point.
             {
@@ -11895,12 +12353,96 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
             drop(_sc);
             let _sc = rustudio_core::bench::scope("dis_deferred");
-            for (th, args) in deferred {
-                crate::script_profiler::with_entry(
-                    crate::script_profiler::EntryKind::Deferred,
-                    || (None, None),
-                    || resume_thread_timed(lua, &th, args),
-                );
+            if !deferred.is_empty() {
+                let fast_def = !rustudio_core::bench::lua_prof_on()
+                    && !crate::script_profiler::on()
+                    && !rustudio_core::bench::hitch_on();
+                let sched_tbl = lua.named_registry_value::<Table>("rs_sched_threads").ok();
+                let outermost = if fast_def { begin_budget(lua) } else { false };
+                let mut done_slots: Vec<i32> = Vec::new();
+                if fast_def && deferred.iter().all(|(_, a)| a.is_empty()) {
+                    let mut batch_errors: Vec<(*mut mlua::ffi::lua_State, mlua::Error)> = Vec::new();
+                    unsafe {
+                        lua.exec_raw_lua(|raw| {
+                            use mlua::ffi;
+                            let cur = raw.state();
+                            let has_tbl = sched_tbl.as_ref().is_some_and(|t| raw.push(t).is_ok());
+                            let tbl_idx = if has_tbl { ffi::lua_gettop(cur) } else { 0 };
+                            for (th, _args) in deferred {
+                                let co = th.state();
+                                let slot_opt = th.slot();
+                                let cs = ffi::lua_costatus(cur, co);
+                                if cs == ffi::LUA_COSUS {
+                                    let mut nres: std::ffi::c_int = 0;
+                                    let st = ffi::lua_resume(co, cur, 0, &mut nres);
+                                    if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+                                        ffi::lua_settop(co, 0);
+                                    } else {
+                                        batch_errors.push((co, raw.rs_pop_error(co, st)));
+                                    }
+                                } else if matches!(cs, ffi::LUA_CONOR | ffi::LUA_CORUN | ffi::LUA_COERR) {
+                                    batch_errors.push((
+                                        co,
+                                        mlua::Error::RuntimeError("cannot resume non-suspended coroutine".into()),
+                                    ));
+                                }
+                                if let Some(slot) = slot_opt {
+                                    if has_tbl {
+                                        ffi::lua_pushnil(cur);
+                                        ffi::lua_rawseti(cur, tbl_idx, slot as _);
+                                    }
+                                    done_slots.push(slot);
+                                }
+                            }
+                            if has_tbl {
+                                ffi::lua_pop(cur, 1);
+                            }
+                        });
+                    }
+                    for (co, err) in batch_errors {
+                        report_frames(lua, &err, thread_frames_state(lua, co));
+                    }
+                    if !done_slots.is_empty() {
+                        unsafe {
+                            lua.with_app_data_mut::<Sched, _>(|s| {
+                                for slot in done_slots {
+                                    s.free_slot(slot);
+                                }
+                            });
+                        }
+                    }
+                } else {
+                    for (th, args) in deferred {
+                        match th {
+                            SchedThread::Handle(th) => {
+                                crate::script_profiler::with_entry(
+                                    crate::script_profiler::EntryKind::Deferred,
+                                    || (None, None),
+                                    || resume_thread_timed(lua, &th, args),
+                                );
+                            }
+                            SchedThread::Slot { state: co, slot } => {
+                                resume_state(lua, co, args);
+                                done_slots.push(slot);
+                            }
+                        }
+                    }
+                    if !done_slots.is_empty() {
+                        if let Some(tbl) = &sched_tbl {
+                            for &slot in &done_slots {
+                                let _ = tbl.raw_set(slot, Value::Nil);
+                            }
+                        }
+                        if let Ok(mut s) = sched(lua) {
+                            for slot in done_slots {
+                                s.free_slot(slot);
+                            }
+                        }
+                    }
+                }
+                if outermost {
+                    end_budget(lua);
+                }
             }
             drop(_sc);
         }
@@ -11955,6 +12497,66 @@ fn thread_frames(lua: &Lua, th: &Thread) -> Vec<(String, u32, Option<String>)> {
         })
     };
     tb.map(|s| s.lines().filter_map(parse_frame).collect()).unwrap_or_default()
+}
+
+fn thread_frames_state(lua: &Lua, thread: *mut mlua::ffi::lua_State) -> Vec<(String, u32, Option<String>)> {
+    let _scope = rustudio_core::bench::scope("script_traceback");
+    let tb = unsafe {
+        lua.exec_raw::<String>((), |state| {
+            let level = i32::from(state == thread);
+            mlua::ffi::luaL_traceback_(state, thread, std::ptr::null(), level);
+        })
+    };
+    tb.map(|s| s.lines().filter_map(parse_frame).collect()).unwrap_or_default()
+}
+
+fn resume_state(lua: &Lua, co: *mut mlua::ffi::lua_State, args: Vec<Value>) {
+    use mlua::ffi;
+    let outermost = begin_budget(lua);
+    let err_opt = unsafe {
+        lua.exec_raw_lua(|raw| {
+            let cur = raw.state();
+            let cs = ffi::lua_costatus(cur, co);
+            if cs != ffi::LUA_COSUS {
+                return if matches!(cs, ffi::LUA_CONOR | ffi::LUA_CORUN | ffi::LUA_COERR) {
+                    Some(mlua::Error::RuntimeError("cannot resume non-suspended coroutine".into()))
+                } else {
+                    None
+                };
+            }
+            let nargs = args.len() as std::ffi::c_int;
+            if nargs > 0 {
+                ffi::luaL_checkstack(co, nargs + 2, std::ptr::null());
+                for v in &args {
+                    match v {
+                        Value::Nil => ffi::lua_pushnil(co),
+                        Value::Boolean(b) => ffi::lua_pushboolean(co, *b as _),
+                        Value::Integer(i) => ffi::lua_pushnumber(co, *i as f64),
+                        Value::Number(x) => ffi::lua_pushnumber(co, *x),
+                        Value::Vector(vec) => ffi::lua_pushvector(co, vec.x(), vec.y(), vec.z()),
+                        other => {
+                            let _ = raw.push_value(other);
+                            ffi::lua_xmove(cur, co, 1);
+                        }
+                    }
+                }
+            }
+            let mut nres: std::ffi::c_int = 0;
+            let st = ffi::lua_resume(co, cur, nargs, &mut nres);
+            if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+                ffi::lua_settop(co, 0);
+                None
+            } else {
+                Some(raw.rs_pop_error(co, st))
+            }
+        })
+    };
+    if outermost {
+        end_budget(lua);
+    }
+    if let Some(err) = err_opt {
+        report_frames(lua, &err, thread_frames_state(lua, co));
+    }
 }
 
 fn parse_frame(l: &str) -> Option<(String, u32, Option<String>)> {
@@ -12234,8 +12836,14 @@ pub(crate) unsafe fn connect_signal_fast(
         return false;
     }
     let ident = unsafe { security::ident_of_state(l) };
-    let is_eng = unsafe { security::is_engine_function_at(l, 2) };
-    let f_script = if is_eng { None } else { unsafe { script_of_function_at(l, 2) } };
+    let f_script = unsafe { script_of_function_at(l, 2) };
+    // A function whose env has a user `script` Instance is never an engine chunk:
+    // skip `lua_getinfo` completely in the 99% user-script case.
+    let is_eng = if f_script.is_some() {
+        false
+    } else {
+        unsafe { security::is_engine_function_at(l, 2) }
+    };
     let owner = if is_eng {
         None
     } else {
@@ -12267,7 +12875,8 @@ pub(crate) unsafe fn connect_signal_fast(
         lua.with_app_data_mut::<Signals, _>(|s| {
             s.next_id += 1;
             let id = s.next_id;
-            let list = s.conns.entry(key).or_default();
+            let arc = s.conns.entry(key).or_default();
+            let list = std::sync::Arc::make_mut(arc);
             let first = list.is_empty();
             list.push(Conn { id, func: f, f_script, owner, once, ident, env });
             s.note_connection(&key, owner);
@@ -12285,7 +12894,9 @@ pub(crate) unsafe fn connect_signal_fast(
             if once {
                 w.has_once.insert(r);
             }
-            w.note_touch_interest(r, name);
+            if matches!(name, "Touched" | "TouchEnded") {
+                w.note_touch_interest(r, name);
+            }
             w.note_listener(r, true);
         });
         if mlua::ffi::lua_checkstack(l, 2) == 0 {

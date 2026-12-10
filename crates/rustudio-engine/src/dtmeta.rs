@@ -372,6 +372,165 @@ unsafe extern "C-unwind" fn index_fn(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
+// Type-specialized zero-overhead __index entry points: verify self by O(1) inline
+// userdata tag (skipping lua_getmetatable + lua_rawequal + lua_pop + meta_at + UTF-8),
+// and fall back to generic `index_fn` on any miss or error.
+unsafe extern "C-unwind" fn index_color3(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let p = ffi::lua_touserdatatagged(l, 1, crate::ltypes::COLOR3_TAG) as *const crate::ltypes::LColor3;
+        if !p.is_null() {
+            let mut len = 0usize;
+            let kp = ffi::lua_tolstring(l, 2, &mut len);
+            if len == 1 && !kp.is_null() {
+                let c = p.read_unaligned().0;
+                let v = match *kp as u8 {
+                    b'R' | b'r' => c[0],
+                    b'G' | b'g' => c[1],
+                    b'B' | b'b' => c[2],
+                    _ => return index_fn(l),
+                };
+                ffi::lua_pushnumber(l, v as f64);
+                return 1;
+            }
+        }
+        index_fn(l)
+    }
+}
+
+unsafe extern "C-unwind" fn index_vector2(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let p = ffi::lua_touserdatatagged(l, 1, crate::ltypes::VECTOR2_TAG) as *const crate::ltypes::LVector2;
+        if !p.is_null() {
+            let mut len = 0usize;
+            let kp = ffi::lua_tolstring(l, 2, &mut len);
+            if !kp.is_null() {
+                let bytes = std::slice::from_raw_parts(kp as *const u8, len);
+                let v = p.read_unaligned().0;
+                match bytes {
+                    b"X" | b"x" => { ffi::lua_pushnumber(l, v.x as f64); return 1; }
+                    b"Y" | b"y" => { ffi::lua_pushnumber(l, v.y as f64); return 1; }
+                    b"Magnitude" | b"magnitude" => { ffi::lua_pushnumber(l, v.length() as f64); return 1; }
+                    b"Unit" | b"unit" => {
+                        let u = if v == glam::Vec2::ZERO { glam::Vec2::splat(f32::NAN) } else { v / v.length() };
+                        crate::ltypes::vector2_push(l, crate::ltypes::LVector2(u));
+                        return 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        index_fn(l)
+    }
+}
+
+unsafe extern "C-unwind" fn index_vector3(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_type(l, 1) == ffi::LUA_TVECTOR {
+            let mut len = 0usize;
+            let kp = ffi::lua_tolstring(l, 2, &mut len);
+            if !kp.is_null() {
+                let bytes = std::slice::from_raw_parts(kp as *const u8, len);
+                let vp = ffi::lua_tovector(l, 1);
+                let v = glam::Vec3::new(*vp, *vp.add(1), *vp.add(2));
+                match bytes {
+                    b"Magnitude" | b"magnitude" => { ffi::lua_pushnumber(l, v.length() as f64); return 1; }
+                    b"Unit" | b"unit" => {
+                        let u = v.normalize_or_zero();
+                        ffi::lua_pushvector(l, u.x, u.y, u.z);
+                        return 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        index_fn(l)
+    }
+}
+
+unsafe extern "C-unwind" fn index_cframe(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let p = ffi::lua_touserdatatagged(l, 1, crate::ltypes::CFRAME_TAG) as *const rustudio_core::math::Xform;
+        if !p.is_null() {
+            let mut len = 0usize;
+            let kp = ffi::lua_tolstring(l, 2, &mut len);
+            if !kp.is_null() {
+                let bytes = std::slice::from_raw_parts(kp as *const u8, len);
+                let x = p.read_unaligned();
+                match bytes {
+                    b"Position" | b"p" => { ffi::lua_pushvector(l, x.pos.x, x.pos.y, x.pos.z); return 1; }
+                    b"X" | b"x" => { ffi::lua_pushnumber(l, x.pos.x as f64); return 1; }
+                    b"Y" | b"y" => { ffi::lua_pushnumber(l, x.pos.y as f64); return 1; }
+                    b"Z" | b"z" => { ffi::lua_pushnumber(l, x.pos.z as f64); return 1; }
+                    b"LookVector" | b"lookVector" => {
+                        let v = -x.rot.z_axis;
+                        ffi::lua_pushvector(l, v.x, v.y, v.z);
+                        return 1;
+                    }
+                    b"RightVector" | b"rightVector" => {
+                        let v = x.rot.x_axis;
+                        ffi::lua_pushvector(l, v.x, v.y, v.z);
+                        return 1;
+                    }
+                    b"UpVector" | b"upVector" => {
+                        let v = x.rot.y_axis;
+                        ffi::lua_pushvector(l, v.x, v.y, v.z);
+                        return 1;
+                    }
+                    b"XVector" => { let v = x.rot.x_axis; ffi::lua_pushvector(l, v.x, v.y, v.z); return 1; }
+                    b"YVector" => { let v = x.rot.y_axis; ffi::lua_pushvector(l, v.x, v.y, v.z); return 1; }
+                    b"ZVector" => { let v = x.rot.z_axis; ffi::lua_pushvector(l, v.x, v.y, v.z); return 1; }
+                    b"Rotation" => {
+                        crate::ltypes::cframe_push(l, rustudio_core::math::Xform { pos: glam::Vec3::ZERO, rot: x.rot });
+                        return 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        index_fn(l)
+    }
+}
+
+unsafe extern "C-unwind" fn index_udim(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let p = ffi::lua_touserdatatagged(l, 1, crate::ltypes::UDIM_TAG) as *const crate::ltypes::LUDim;
+        if !p.is_null() {
+            let mut len = 0usize;
+            let kp = ffi::lua_tolstring(l, 2, &mut len);
+            if !kp.is_null() {
+                let bytes = std::slice::from_raw_parts(kp as *const u8, len);
+                let u = p.read_unaligned();
+                match bytes {
+                    b"Scale" => { ffi::lua_pushnumber(l, u.scale as f64); return 1; }
+                    b"Offset" => { ffi::lua_pushnumber(l, u.offset as f64); return 1; }
+                    _ => {}
+                }
+            }
+        }
+        index_fn(l)
+    }
+}
+
+unsafe extern "C-unwind" fn index_udim2(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let p = ffi::lua_touserdatatagged(l, 1, crate::ltypes::UDIM2_TAG) as *const crate::ltypes::LUDim2;
+        if !p.is_null() {
+            let mut len = 0usize;
+            let kp = ffi::lua_tolstring(l, 2, &mut len);
+            if !kp.is_null() {
+                let bytes = std::slice::from_raw_parts(kp as *const u8, len);
+                let u = p.read_unaligned();
+                match bytes {
+                    b"X" | b"Width" => { crate::ltypes::udim_push(l, u.x); return 1; }
+                    b"Y" | b"Height" => { crate::ltypes::udim_push(l, u.y); return 1; }
+                    _ => {}
+                }
+            }
+        }
+        index_fn(l)
+    }
+}
+
 /// The CFrame at 1 (self already known to be one).
 unsafe fn cframe_at(l: *mut ffi::lua_State) -> Option<rustudio_core::math::Xform> {
     unsafe { crate::ltypes::cframe_at(l, 1) }
@@ -734,6 +893,29 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
         ffi::lua_gettop(l)
     }
 }
+
+// Type-specialized zero-overhead __namecall entry points skipping meta_at + string match.
+macro_rules! specialized_namecall {
+    ($fname:ident, $helper:ident) => {
+        unsafe extern "C-unwind" fn $fname(l: *mut ffi::lua_State) -> c_int {
+            unsafe {
+                let name = ffi::lua_namecallatom(l, std::ptr::null_mut());
+                if !name.is_null() {
+                    let n = ffi::lua_gettop(l);
+                    if let Some(r) = $helper(l, CStr::from_ptr(name).to_bytes(), n) {
+                        return r;
+                    }
+                }
+                namecall_fn(l)
+            }
+        }
+    };
+}
+specialized_namecall!(namecall_cframe, cf_method_fast);
+specialized_namecall!(namecall_vector3, v3_method_fast);
+specialized_namecall!(namecall_vector2, v2_method_fast);
+specialized_namecall!(namecall_color3, c3_method_fast);
+specialized_namecall!(namecall_udim2, udim2_method_fast);
 
 // ------------------------------------------------------- CFrame fast paths
 //
@@ -1303,6 +1485,60 @@ unsafe extern "C-unwind" fn op_fn(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
+// Type-specialized arithmetic operators skipping lua_tointegerx(upv 3) dispatch.
+unsafe extern "C-unwind" fn op_cf_mul(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(l) == 2 {
+            if let Some(r) = cf_op_fast(l, 1) { return r; }
+        }
+        op_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn op_v2_add(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(l) == 2 {
+            if let (Some(a), Some(b)) = (crate::ltypes::vector2_at(l, 1), crate::ltypes::vector2_at(l, 2)) {
+                crate::ltypes::vector2_push(l, crate::ltypes::LVector2(a.0 + b.0));
+                return 1;
+            }
+        }
+        op_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn op_v2_sub(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(l) == 2 {
+            if let (Some(a), Some(b)) = (crate::ltypes::vector2_at(l, 1), crate::ltypes::vector2_at(l, 2)) {
+                crate::ltypes::vector2_push(l, crate::ltypes::LVector2(a.0 - b.0));
+                return 1;
+            }
+        }
+        op_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn op_v2_mul(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(l) == 2 {
+            if let Some(r) = dt_op_fast(l, 6) { return r; }
+        }
+        op_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn op_u2_add(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(l) == 2 {
+            if let (Some(a), Some(b)) = (crate::ltypes::udim2_at(l, 1), crate::ltypes::udim2_at(l, 2)) {
+                crate::ltypes::udim2_push(l, crate::ltypes::LUDim2 {
+                    x: crate::ltypes::LUDim { scale: a.x.scale + b.x.scale, offset: a.x.offset.wrapping_add(b.x.offset) },
+                    y: crate::ltypes::LUDim { scale: a.y.scale + b.y.scale, offset: a.y.offset.wrapping_add(b.y.offset) },
+                });
+                return 1;
+            }
+        }
+        op_fn(l)
+    }
+}
+
 // --------------------------------------------------------------- errors
 
 /// Studio's text for an mlua failure inside a datatype member: argument
@@ -1828,6 +2064,19 @@ fn install_parts(
     let errtext = errtext(lua)?;
     let meta_ptr = mlua::LightUserData(meta as *const TypeMeta as *mut c_void);
 
+    let idx_fn: unsafe extern "C-unwind" fn(*mut ffi::lua_State) -> c_int = if dt_fast() {
+        match meta.name {
+            "Color3" => index_color3,
+            "Vector2" => index_vector2,
+            "Vector3" => index_vector3,
+            "CFrame" => index_cframe,
+            "UDim" => index_udim,
+            "UDim2" => index_udim2,
+            _ => index_fn,
+        }
+    } else {
+        index_fn
+    };
     let index = unsafe {
         lua.exec_raw::<Function>(
             (
@@ -1838,7 +2087,7 @@ fn install_parts(
                 errtext.clone(),
                 self_mt.clone(),
             ),
-            |l| ffi::lua_pushcclosurek(l, index_fn, std::ptr::null(), 6, None),
+            |l| ffi::lua_pushcclosurek(l, idx_fn, std::ptr::null(), 6, None),
         )?
     };
     let newindex = unsafe {
@@ -1860,10 +2109,22 @@ fn install_parts(
     if meta.quoted {
         mt.raw_set("__namecall", Value::Nil)?;
     } else {
+        let nc_fn: unsafe extern "C-unwind" fn(*mut ffi::lua_State) -> c_int = if dt_fast() {
+            match meta.name {
+                "CFrame" => namecall_cframe,
+                "Vector3" => namecall_vector3,
+                "Vector2" => namecall_vector2,
+                "Color3" => namecall_color3,
+                "UDim2" => namecall_udim2,
+                _ => namecall_fn,
+            }
+        } else {
+            namecall_fn
+        };
         let namecall = unsafe {
             lua.exec_raw::<Function>(
                 (parts.methods.clone(), meta_ptr, errtext.clone(), self_mt.clone()),
-                |l| ffi::lua_pushcclosurek(l, namecall_fn, std::ptr::null(), 4, None),
+                |l| ffi::lua_pushcclosurek(l, nc_fn, std::ptr::null(), 4, None),
             )?
         };
         mt.raw_set("__namecall", namecall)?;
@@ -1894,9 +2155,17 @@ fn install_parts(
                 ("UDim2", "__unm") => 15,
                 _ => 0,
             };
+            let op_entry: unsafe extern "C-unwind" fn(*mut ffi::lua_State) -> c_int = match fast {
+                1 => op_cf_mul,
+                4 => op_v2_add,
+                5 => op_v2_sub,
+                6 => op_v2_mul,
+                13 => op_u2_add,
+                _ => op_fn,
+            };
             let w = unsafe {
                 lua.exec_raw::<Function>((f, errtext.clone(), fast, self_mt.clone()), |l| {
-                    ffi::lua_pushcclosurek(l, op_fn, std::ptr::null(), 4, None)
+                    ffi::lua_pushcclosurek(l, op_entry, std::ptr::null(), 4, None)
                 })?
             };
             mt.raw_set(*op, w)?;
@@ -2573,6 +2842,144 @@ unsafe fn small_ctor_fast(l: *mut ffi::lua_State, id: ffi::lua_Integer, n: c_int
     }
 }
 
+// Dedicated single-purpose C constructors (skip lua_tointegerx(upv 4) dispatch and redundant checkstack).
+unsafe extern "C-unwind" fn ctor_vector2_new(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let n = ffi::lua_gettop(l);
+        if n == 2 {
+            if let (Some(x), Some(y)) = (num_at(l, 1), num_at(l, 2)) {
+                crate::ltypes::vector2_push(l, crate::ltypes::LVector2(glam::Vec2::new(x, y)));
+                return 1;
+            }
+        } else if n == 0 {
+            crate::ltypes::vector2_push(l, crate::ltypes::LVector2(glam::Vec2::ZERO));
+            return 1;
+        } else if n == 1 {
+            if let Some(x) = num_at(l, 1) {
+                crate::ltypes::vector2_push(l, crate::ltypes::LVector2(glam::Vec2::new(x, 0.0)));
+                return 1;
+            }
+        }
+        ctor_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn ctor_color3_new(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let n = ffi::lua_gettop(l);
+        if n == 3 {
+            if let (Some(r), Some(g), Some(b)) = (num_at(l, 1), num_at(l, 2), num_at(l, 3)) {
+                crate::ltypes::color3_push(l, crate::ltypes::LColor3([r, g, b]));
+                return 1;
+            }
+        } else if n == 0 {
+            crate::ltypes::color3_push(l, crate::ltypes::LColor3([0.0, 0.0, 0.0]));
+            return 1;
+        }
+        ctor_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn ctor_color3_rgb(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let n = ffi::lua_gettop(l);
+        if n == 3 {
+            if let (Some(r), Some(g), Some(b)) = (num_at(l, 1), num_at(l, 2), num_at(l, 3)) {
+                const INV255: f32 = 1.0 / 255.0;
+                crate::ltypes::color3_push(l, crate::ltypes::LColor3([r * INV255, g * INV255, b * INV255]));
+                return 1;
+            }
+        }
+        ctor_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn ctor_udim_new(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let n = ffi::lua_gettop(l);
+        if n == 2 {
+            if let Some(s) = num_at(l, 1) {
+                if ffi::lua_type(l, 2) == ffi::LUA_TNUMBER {
+                    let o = ffi::lua_tonumber(l, 2);
+                    if o.is_finite() {
+                        crate::ltypes::udim_push(l, crate::ltypes::LUDim { scale: s, offset: o as i32 });
+                        return 1;
+                    }
+                }
+            }
+        }
+        ctor_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn ctor_udim2_new(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let n = ffi::lua_gettop(l);
+        if n == 4 {
+            if let (Some(xs), Some(xo), Some(ys), Some(yo)) = (num_at(l, 1), num_at(l, 2), num_at(l, 3), num_at(l, 4)) {
+                crate::ltypes::udim2_push(
+                    l,
+                    crate::ltypes::LUDim2 {
+                        x: crate::ltypes::LUDim { scale: xs, offset: xo as i32 },
+                        y: crate::ltypes::LUDim { scale: ys, offset: yo as i32 },
+                    },
+                );
+                return 1;
+            }
+        } else if n == 2 {
+            if let (Some(x), Some(y)) = (crate::ltypes::udim_at(l, 1), crate::ltypes::udim_at(l, 2)) {
+                crate::ltypes::udim2_push(l, crate::ltypes::LUDim2 { x, y });
+                return 1;
+            }
+        }
+        ctor_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn ctor_udim2_offset(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let n = ffi::lua_gettop(l);
+        if n == 2 && ffi::lua_type(l, 1) == ffi::LUA_TNUMBER && ffi::lua_type(l, 2) == ffi::LUA_TNUMBER {
+            let x = ffi::lua_tonumber(l, 1);
+            let y = ffi::lua_tonumber(l, 2);
+            if x.is_finite() && y.is_finite() {
+                crate::ltypes::udim2_push(
+                    l,
+                    crate::ltypes::LUDim2 {
+                        x: crate::ltypes::LUDim { scale: 0.0, offset: x as i32 },
+                        y: crate::ltypes::LUDim { scale: 0.0, offset: y as i32 },
+                    },
+                );
+                return 1;
+            }
+        }
+        ctor_fn(l)
+    }
+}
+unsafe extern "C-unwind" fn ctor_cframe_new(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let n = ffi::lua_gettop(l);
+        if n == 3 {
+            if let (Some(x), Some(y), Some(z)) = (num_at(l, 1), num_at(l, 2), num_at(l, 3)) {
+                crate::ltypes::cframe_push(
+                    l,
+                    rustudio_core::math::Xform { pos: glam::Vec3::new(x, y, z), rot: glam::Mat3::IDENTITY },
+                );
+                return 1;
+            }
+        } else if n == 1 && ffi::lua_type(l, 1) == ffi::LUA_TVECTOR {
+            let p = ffi::lua_tovector(l, 1);
+            crate::ltypes::cframe_push(
+                l,
+                rustudio_core::math::Xform { pos: glam::Vec3::new(*p, *p.add(1), *p.add(2)), rot: glam::Mat3::IDENTITY },
+            );
+            return 1;
+        } else if n == 0 {
+            crate::ltypes::cframe_push(
+                l,
+                rustudio_core::math::Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            );
+            return 1;
+        }
+        ctor_fn(l)
+    }
+}
+
 /// `invalid argument #1 (…)` → `invalid argument #1 to 'new' (…)`.
 fn name_arg_error(msg: &str, fname: &str) -> String {
     if fname.is_empty() {
@@ -2616,6 +3023,16 @@ pub fn install_constructors(lua: &Lua) -> mlua::Result<()> {
                 (true, ..) => 1,
             };
             let fast = ctor_fast_id(ty, &key);
+            let entry: unsafe extern "C-unwind" fn(*mut ffi::lua_State) -> c_int = match fast {
+                1 => ctor_cframe_new,
+                4 => ctor_color3_new,
+                5 => ctor_color3_rgb,
+                6 => ctor_udim2_new,
+                8 => ctor_udim2_offset,
+                9 => ctor_vector2_new,
+                13 => ctor_udim_new,
+                _ => ctor_fn,
+            };
             let w = unsafe {
                 lua.exec_raw::<Function>((f, errtext.clone(), lenient, fast, k.clone()), |l| {
                     // The key string lives as long as the (frozen) table.
@@ -2624,7 +3041,7 @@ pub fn install_constructors(lua: &Lua) -> mlua::Result<()> {
                         None => ffi::lua_tolstring(l, -1, std::ptr::null_mut()),
                     };
                     ffi::lua_pop(l, 1);
-                    ffi::lua_pushcclosurek(l, ctor_fn, name, 4, None);
+                    ffi::lua_pushcclosurek(l, entry, name, 4, None);
                 })?
             };
             t.raw_set(k, w)?;

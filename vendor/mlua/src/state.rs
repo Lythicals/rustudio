@@ -2620,6 +2620,18 @@ impl Lua {
         }
     }
 
+    /// rustudio: registers an alias `TypeId` for an inline Luau userdata tag so `AnyUserData::is::<A>()`
+    /// returns `true` for that tag while keeping `borrow::<T>()` strictly type-checked against `inline_tag_types`.
+    #[cfg(feature = "luau")]
+    #[doc(hidden)]
+    pub fn register_inline_userdata_alias<A: 'static>(&self, tag: c_int) {
+        debug_assert!((64..128).contains(&tag));
+        let raw = self.lock();
+        unsafe {
+            (*raw.extra.get()).inline_tag_aliases[tag as usize] = Some(TypeId::of::<A>());
+        }
+    }
+
     /// rustudio: borrows app data `T` immutably inside a raw C callback on the VM thread
     /// without taking `ReentrantMutex` or cloning `Arc`.
     #[doc(hidden)]

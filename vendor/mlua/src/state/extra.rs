@@ -44,6 +44,8 @@ pub(crate) struct ExtraData {
     pub(super) last_checked_userdata_mt: (*const c_void, Option<TypeId>),
     #[cfg(feature = "luau")]
     pub(crate) inline_tag_types: [Option<TypeId>; 128],
+    #[cfg(feature = "luau")]
+    pub(crate) inline_tag_aliases: [Option<TypeId>; 128],
 
     // When Lua instance dropped, setting `None` would prevent collecting `RegistryKey`s
     pub(super) registry_unref_list: Arc<Mutex<Option<Vec<c_int>>>>,
@@ -176,6 +178,8 @@ impl ExtraData {
             last_checked_userdata_mt: (ptr::null(), None),
             #[cfg(feature = "luau")]
             inline_tag_types: [None; 128],
+            #[cfg(feature = "luau")]
+            inline_tag_aliases: [None; 128],
             registry_unref_list: Arc::new(Mutex::new(Some(Vec::new()))),
             app_data: AppData::default(),
             app_data_priv: AppData::default(),
