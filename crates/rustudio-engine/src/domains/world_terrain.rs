@@ -36,6 +36,10 @@ use crate::ltypes::*;
 use crate::runtime::*;
 use rustudio_core::terrain::{self, Voxels};
 
+#[path = "world_terrain_ops.rs"]
+mod ops;
+pub(super) use ops::step;
+
 const CELL_TO_SMOOTH: &[(&str, &str)] = &[
     ("Empty", "Air"),
     ("Grass", "Grass"),
@@ -133,7 +137,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         };
     }
     if class != "Terrain" {
-        return None;
+        return ops::op_call(lua, name, this, class, args);
+    }
+    if let Some(r) = ops::terrain_call(lua, name, this, args) {
+        return Some(r);
     }
     Some(match name {
         "GetCell" => (|| {
@@ -244,8 +251,6 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             fill_slot_call(lua, name, this, args)
         }
         "SmoothRegion" | "SmoothRegionMaterialSlots" => smooth_region_call(lua, name, this, args),
-        "ReadVoxelsAsync_beta" | "WriteVoxelsAsync_beta" | "ModifyVoxelsAsync_beta" | "IterateVoxelsAsync_beta"
-        | "ClearVoxelsAsync_beta" => Err(rt_err("Beta is not enabled")),
         _ => return None,
     })
 }
