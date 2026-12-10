@@ -2476,6 +2476,7 @@ local function step_style_transitions(dt)
     if dt <= 0 then return end
     local delta = G.style_f32(dt)
     local ts_svc = nil
+    local sync_si, sync_sk, sync_sv
     for inst, map in style_tweens do
         local changed_props = nil
         local vals = styled[inst]
@@ -2510,6 +2511,10 @@ local function step_style_transitions(dt)
             if not (ok_eq and same) then
                 vals[k] = next_v
                 if pseudo_owner[inst] then pcall(set_prop, inst, k, next_v) end
+                if not sync_si then sync_si, sync_sk, sync_sv = {}, {}, {} end
+                table.insert(sync_si, inst)
+                table.insert(sync_sk, k)
+                table.insert(sync_sv, next_v)
                 if not changed_props then changed_props = {} end
                 table.insert(changed_props, k)
             end
@@ -2530,6 +2535,9 @@ local function step_style_transitions(dt)
         if next(map) == nil then
             style_tweens[inst] = nil
         end
+    end
+    if sync_si then
+        G.style_sync_overlay(sync_si, sync_sk, sync_sv, nil, nil)
     end
 end
 __rs_get_styled_signal = function(self, prop)
@@ -3063,6 +3071,8 @@ function step_styles(style_rev, w, h, hover_sig)
     -- Apply into separate per-instance styled value table (never mutating own DOM properties
     -- on normal instances, so Changed / GetPropertyChangedSignal do not fire; pseudo-children
     -- receive direct writes so layout/rendering sees them).
+    local sync_si, sync_sk, sync_sv
+    local sync_di, sync_dk
     G.profile_step(8, function()
     for inst in cand do
         local props = merged[inst]
@@ -3101,6 +3111,10 @@ function step_styles(style_rev, w, h, hover_sig)
                     end
                     vals[k] = next_v
                     if is_pseudo then pcall(set_prop, inst, k, next_v) end
+                    if not sync_si then sync_si, sync_sk, sync_sv = {}, {}, {} end
+                    table.insert(sync_si, inst)
+                    table.insert(sync_sk, k)
+                    table.insert(sync_sv, next_v)
                     if not (ok_veq and same_v) then
                         if not changed_props then changed_props = {} end
                         table.insert(changed_props, k)
@@ -3115,6 +3129,9 @@ function step_styles(style_rev, w, h, hover_sig)
                     if ts then ts[k] = nil end
                     vals[k] = nil
                     if last then last[k] = nil end
+                    if not sync_di then sync_di, sync_dk = {}, {} end
+                    table.insert(sync_di, inst)
+                    table.insert(sync_dk, k)
                     local ok_c, own_v = pcall(get_prop, inst, k)
                     if is_pseudo and inst.Parent then
                         local cd = step_styles_defaults[inst.ClassName]
@@ -3167,8 +3184,14 @@ function step_styles(style_rev, w, h, hover_sig)
             styled[pk] = nil
             style_targets[pk] = nil
             merged[pk], merged_tr[pk] = nil, nil
+            if not sync_di then sync_di, sync_dk = {}, {} end
+            table.insert(sync_di, pk)
+            table.insert(sync_dk, "")
             if next(map) == nil then pseudo_kids[host] = nil end
         end
+    end
+    if sync_si or sync_di then
+        G.style_sync_overlay(sync_si, sync_sk, sync_sv, sync_di, sync_dk)
     end
     G.style_props_discard()
     table.clear(pending_dirty)

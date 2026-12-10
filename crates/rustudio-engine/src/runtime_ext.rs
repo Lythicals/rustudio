@@ -5850,15 +5850,16 @@ pub(crate) fn seed_unlaid(w: &mut World, r: Ref) {
 /// Computes a ScrollingFrame's `(AbsoluteCanvasSize, AbsoluteWindowSize)` to
 /// match Studio (and `domains/gui_input.luau`).
 fn scrolling_sizes(w: &mut World, r: Ref) -> ([f32; 2], [f32; 2]) {
+    let _styled = crate::gui::enter_styled(w.d().id);
     let size = drawn_box(w, r).map_or_else(|| abs_now(w, r).size, |b| b.size);
     let d = w.d();
-    let cs = match d.prop(r, "CanvasSize") {
+    let cs = match crate::gui::eff_prop(d, r, "CanvasSize") {
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0, 0.0, 2.0, 0.0],
     };
-    let thickness = rustudio_render::scene::f32_of(d.prop(r, "ScrollBarThickness")).unwrap_or(12.0);
+    let thickness = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, r, "ScrollBarThickness")).unwrap_or(12.0);
     let gutter = if thickness > 0.0 { thickness + 1.0 } else { 0.0 };
-    let sd = rustudio_render::scene::enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
+    let sd = rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
     let can_x = sd != 2;
     let can_y = sd != 1;
     let laid = w.input.gui_layout.get(&r).copied();
@@ -5903,12 +5904,12 @@ fn scroll_geometry(
 ) -> ScrollGeometry {
     use rustudio_render::scene::{enum_u32, f32_of};
     let ScrollSizeInputs { size, parent_size, scale } = inputs;
-    let cs = match d.prop(r, "CanvasSize") {
+    let cs = match crate::gui::eff_prop(d, r, "CanvasSize") {
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0, 0.0, 2.0, 0.0],
     };
     let raw = [cs[0] * parent_size[0] + cs[1] * scale, cs[2] * parent_size[1] + cs[3] * scale];
-    let auto = enum_u32(d.prop(r, "AutomaticCanvasSize")).unwrap_or(0);
+    let auto = enum_u32(crate::gui::eff_prop(d, r, "AutomaticCanvasSize")).unwrap_or(0);
     let nominal = [raw[0].max(size[0]), raw[1].max(size[1])];
     let canvas = if auto == 0 {
         nominal
@@ -5919,16 +5920,16 @@ fn scroll_geometry(
             if auto & 2 != 0 { nominal[1].max(grown[1]) } else { nominal[1] },
         ]
     };
-    let direction = enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
+    let direction = enum_u32(crate::gui::eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
     let vbar = direction != 1 && canvas[1] > size[1] + 0.5;
     let hbar = direction != 2 && canvas[0] > size[0] + 0.5;
-    let thickness = f32_of(d.prop(r, "ScrollBarThickness")).unwrap_or(12.0);
+    let thickness = f32_of(crate::gui::eff_prop(d, r, "ScrollBarThickness")).unwrap_or(12.0);
     let gutter = if thickness > 0.0 { (thickness + 1.0) * scale } else { 0.0 };
     let window = [
         (size[0] - if vbar { gutter } else { 0.0 }).max(0.0),
         (size[1] - if hbar { gutter } else { 0.0 }).max(0.0),
     ];
-    let inset = |name, shown| match enum_u32(d.prop(r, name)).unwrap_or(0) {
+    let inset = |name, shown| match enum_u32(crate::gui::eff_prop(d, r, name)).unwrap_or(0) {
         2 => gutter,
         1 if shown => gutter,
         _ => 0.0,
@@ -6105,6 +6106,7 @@ fn abs_memo_holds(w: &World, m: &AbsMemo) -> bool {
 /// `gui_layout_gen` 0, is written in place by tests: worked out every
 /// time.)
 pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
+    let _styled = crate::gui::enter_styled(w.d().id);
     abs_scan(w);
     if w.input.gui_layout_gen == 0 {
         return abs_compute(w, r, None);
@@ -6168,6 +6170,7 @@ thread_local! {
 /// else measured now in the object's box (Studio lays it out on the read),
 /// else (not measurable yet) estimated from the text length and TextSize.
 pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
+    let _styled = crate::gui::enter_styled(w.d().id);
     let drawn = w.input.gui_layout.get(&r).and_then(|b| b.text);
     let measured = match drawn {
         Some(t) if !text_dirty(w, r) => Some(t),
@@ -6180,11 +6183,11 @@ pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
         return t;
     }
     let d = w.d();
-    let text = match d.prop(r, "Text") {
+    let text = match crate::gui::eff_prop(d, r, "Text") {
         Some(Variant::String(s)) => s,
         _ => String::new(),
     };
-    let size = rustudio_render::scene::f32_of(d.prop(r, "TextSize")).unwrap_or(14.0);
+    let size = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, r, "TextSize")).unwrap_or(14.0);
     let width = text.chars().count() as f32 * size * mech::TEXT_WIDTH_PER_SIZE;
     [width, if text.is_empty() { 0.0 } else { size }]
 }
@@ -6294,8 +6297,8 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
                 .get_by_ref(p)
                 .and_then(|i| i.children().iter().copied().find(|k| d.class_of(*k).is_some_and(|c| doc::is_a(&c, cls))))
         };
-        let auto = rustudio_render::scene::enum_u32(d.prop(x, "AutomaticSize")).unwrap_or(0);
-        let u2 = |name: &str| match d.prop(x, name) {
+        let auto = rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, x, "AutomaticSize")).unwrap_or(0);
+        let u2 = |name: &str| match crate::gui::eff_prop(d, x, name) {
             Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
             _ => [0.0; 4],
         };
@@ -6313,7 +6316,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             }
         }
         if let Some(pad) = parent_layout.padding {
-            let u = |name: &str| match d.prop(pad, name) {
+            let u = |name: &str| match crate::gui::eff_prop(d, pad, name) {
                 Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
                 _ => [0.0, 0.0],
             };
@@ -6356,14 +6359,14 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         }
         let s = u2("Size");
         let p = u2("Position");
-        let (sw, sh) = match rustudio_render::scene::enum_u32(d.prop(x, "SizeConstraint")) {
+        let (sw, sh) = match rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, x, "SizeConstraint")) {
             Some(1) => (csize[0], csize[0]),
             Some(2) => (csize[1], csize[1]),
             _ => (csize[0], csize[1]),
         };
         let mut size = [s[0] * sw + s[1] * scale, s[2] * sh + s[3] * scale];
         if let Some(c) = child_of(x, "UISizeConstraint") {
-            let v = |n: &str, dflt: f32| match d.prop(c, n) {
+            let v = |n: &str, dflt: f32| match crate::gui::eff_prop(d, c, n) {
                 Some(Variant::Vector2(v)) => [v.x, v.y],
                 _ => [dflt, dflt],
             };
@@ -6376,9 +6379,9 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             }
         }
         if let Some(c) = child_of(x, "UIAspectRatioConstraint") {
-            let ratio = rustudio_render::scene::f32_of(d.prop(c, "AspectRatio")).unwrap_or(1.0).max(1e-3);
-            if rustudio_render::scene::enum_u32(d.prop(c, "AspectType")) == Some(1) {
-                if rustudio_render::scene::enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
+            let ratio = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, c, "AspectRatio")).unwrap_or(1.0).max(1e-3);
+            if rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, c, "AspectType")) == Some(1) {
+                if rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, c, "DominantAxis")) == Some(1) {
                     size[0] = size[1] * ratio;
                 } else {
                     size[1] = size[0] / ratio;
@@ -6432,7 +6435,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         let (dx, dy) = (cx - pcx, cy - pcy);
         let (tx, ty) = (pcx + cs * dx - sn * dy, pcy + sn * dx + cs * dy);
         // (a UIListLayout / UIGridLayout's child doesn't turn: gui_walk)
-        let rot = if placed.is_some() { 0.0 } else { rustudio_render::scene::f32_of(d.prop(x, "Rotation")).unwrap_or(0.0) };
+        let rot = if placed.is_some() { 0.0 } else { rustudio_render::scene::f32_of(crate::gui::eff_prop(d, x, "Rotation")).unwrap_or(0.0) };
         cur = AbsBox { pos: [tx - size[0] * 0.5, ty - size[1] * 0.5], size, rot: cur.rot + rot };
         cur_ref = x;
         scroll_basis = csize;
@@ -6534,7 +6537,7 @@ fn name_sorts_siblings(d: &Document, r: Ref) -> Option<Ref> {
     let p = i.parent();
     let sorted = d.dom.get_by_ref(p)?.children().iter().any(|&k| {
         d.dom.get_by_ref(k).is_some_and(|k| doc::is_a(&k.class, "UIGridStyleLayout"))
-            && rustudio_render::scene::enum_u32(d.prop(k, "SortOrder")).unwrap_or(2) == 0
+            && rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, k, "SortOrder")).unwrap_or(2) == 0
     });
     sorted.then_some(p)
 }
@@ -6655,9 +6658,9 @@ fn stamp_parent(d: &Document, stamps: &mut rustc_hash::FxHashMap<Ref, u64>, cloc
             p = pi.parent();
             continue;
         }
-        let grows = doc::is_a(&pi.class, "GuiObject") && enum_u32(d.prop(p, "AutomaticSize")).unwrap_or(0) != 0;
+        let grows = doc::is_a(&pi.class, "GuiObject") && enum_u32(crate::gui::eff_prop(d, p, "AutomaticSize")).unwrap_or(0) != 0;
         let lays_out = grows
-            || (pi.class == "ScrollingFrame" && enum_u32(d.prop(p, "AutomaticCanvasSize")).unwrap_or(0) != 0)
+            || (pi.class == "ScrollingFrame" && enum_u32(crate::gui::eff_prop(d, p, "AutomaticCanvasSize")).unwrap_or(0) != 0)
             || pi.children().iter().any(|&k| {
                 d.dom.get_by_ref(k).is_some_and(|k| {
                     matches!(k.class.as_str(), "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout")
@@ -6759,6 +6762,63 @@ fn abs_scan(w: &mut World) {
     *abs_scan = end;
 }
 
+/// Invalidates cached script layout reads (`abs_dirty`, `layout_dirty`, `read_layout`,
+/// `abs_memo`, `text_memo`, `abs_fast_cache`) when StyleSheets mutate isolated styled
+/// properties without writing to the DOM journal.
+pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
+    if marks.is_empty() {
+        return;
+    }
+    w.abs_fast_cache = None;
+    w.abs_epoch += 1;
+    w.styled_layout_marks.extend(marks.iter().cloned());
+    if !w.abs_memo.is_empty() || !w.text_memo.is_empty() {
+        w.abs_clock += 1;
+        let World { doc, abs_stamps, abs_clock, .. } = w;
+        if let Some(d) = doc.as_ref() {
+            let clock = *abs_clock;
+            let props = layout_props();
+            for mark in marks {
+                let (r, is_layout) = match *mark {
+                    doc::Mark::Prop(r, name) => (r, props.contains(&name)),
+                    doc::Mark::Tree(r) => (r, true),
+                };
+                if !is_layout {
+                    continue;
+                }
+                let Some(i) = d.dom.get_by_ref(r) else { continue };
+                if doc::is_a(&i.class, "UIComponent") {
+                    if i.parent().is_some() {
+                        stamp_change(d, abs_stamps, clock, i.parent());
+                    }
+                } else if doc::is_a(&i.class, "GuiBase2d") {
+                    stamp_change(d, abs_stamps, clock, r);
+                }
+            }
+        }
+    }
+    let World { doc, abs_dirty, layout_dirty, read_layout, .. } = w;
+    let Some(d) = doc.as_ref() else { return };
+    mark_layout_roots(d, marks, abs_dirty);
+    for mark in marks {
+        let r = match *mark {
+            doc::Mark::Prop(r, name) if layout_props().contains(&name) => r,
+            doc::Mark::Tree(r) => r,
+            _ => continue,
+        };
+        if let Some(i) = d.dom.get_by_ref(r) {
+            if doc::is_a(&i.class, "GuiBase2d") || doc::is_a(&i.class, "UIComponent") {
+                let root = if matches!(*mark, doc::Mark::Prop(_, name) if name.as_str() == "LayoutOrder") {
+                    i.parent()
+                } else {
+                    r
+                };
+                invalidate_layout_ancestors(d, layout_dirty, read_layout, root);
+            }
+        }
+    }
+}
+
 /// A GUI child left `parent` (`whole`: one that may have shaped `parent`'s
 /// own box or content, a UIComponent).
 pub(crate) fn invalidate_layout_parent(w: &mut World, parent: Ref, whole: bool) {
@@ -6854,7 +6914,7 @@ impl ReadLayout {
                     Some("UIPadding") if layout.padding.is_none() => layout.padding = Some(r),
                     Some("UIScale") if !ui_scale => {
                         ui_scale = true;
-                        layout.own_scale = rustudio_render::scene::f32_of(d.prop(r, "Scale")).unwrap_or(1.0);
+                        layout.own_scale = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, r, "Scale")).unwrap_or(1.0);
                     }
                     _ => {}
                 }
@@ -6952,6 +7012,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
     {
         let _s = rustudio_core::bench::scope("lc_scan");
         let mut w = world(lua)?;
+        let _styled = crate::gui::enter_styled(w.d().id);
         let view = w.input.view_size;
         topbar_due = view[0] > 0.0;
         let mut all = false;
@@ -6999,7 +7060,16 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         if !ok {
             all = true;
         }
-        // The delivered drawing covers the journal up to this pass. Later
+        let styled_marks = std::mem::take(&mut w.styled_layout_marks);
+        if need_marks && !styled_marks.is_empty() {
+            for m in styled_marks {
+                match m {
+                    doc::Mark::Tree(_) => layout_marks.push(m),
+                    doc::Mark::Prop(_, name) if props.contains(&name) => layout_marks.push(m),
+                    _ => {}
+                }
+            }
+        }
         // script reads still detect any mutations that happen after it.
         // (The kept reads are checked again against the cleared marks.)
         w.abs_scan = w.d().journal_end();
@@ -7364,7 +7434,7 @@ pub(crate) fn content_size(w: &World, r: Ref) -> [f32; 2] {
     let mut any = false;
     for &k in children {
         if !d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject"))
-            || matches!(d.prop(k, "Visible"), Some(Variant::Bool(false)))
+            || matches!(crate::gui::eff_prop(d, k, "Visible"), Some(Variant::Bool(false)))
         {
             continue;
         }
@@ -7470,7 +7540,7 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
         p.children().iter().copied().find(|c| d.class_of(*c).is_some_and(|k| k == "UIPadding"))
     });
     if let Some(pad) = pad {
-        let u = |name: &str| match d.prop(pad, name) {
+        let u = |name: &str| match crate::gui::eff_prop(d, pad, name) {
             Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
             _ => [0.0, 0.0],
         };
@@ -7482,14 +7552,14 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
             psize[1] - top - b[0] * psize[1] - b[1],
         ];
     }
-    let udim2 = |name: &str| match d.prop(r, name) {
+    let udim2 = |name: &str| match crate::gui::eff_prop(d, r, name) {
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0; 4],
     };
     let s = udim2("Size");
     let p = udim2("Position");
     let mut size = [s[0] * psize[0] + s[1], s[2] * psize[1] + s[3]];
-    if rustudio_render::scene::enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0) != 0 {
+    if rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, r, "AutomaticSize")).unwrap_or(0) != 0 {
         let at = [p[0] * psize[0] + p[1], p[2] * psize[1] + p[3]];
         if let Some(grown) = crate::gui::auto_grow_now(d, r, size, psize, at, 1.0) {
             size = grown;

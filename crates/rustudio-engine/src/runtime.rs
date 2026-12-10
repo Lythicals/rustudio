@@ -352,8 +352,8 @@ pub struct World {
     pub abs_dirty: rustc_hash::FxHashSet<Ref>,
     pub abs_all: bool,
     pub(crate) layout_dirty: rustc_hash::FxHashSet<Ref>,
+    pub(crate) styled_layout_marks: Vec<doc::Mark>,
     pub(crate) read_layout: rustc_hash::FxHashMap<Ref, ext::ReadLayout>,
-    /// Boxes `ext::abs_now` worked out for reads, kept across frames until
     /// something they depend on changes: a script reading the same undrawn
     /// objects again (a game's marquee poll: 277 labels every 0.5 s,
     /// most in hidden menus) laid each one out again on every read.
@@ -1406,6 +1406,7 @@ impl World {
             abs_dirty: Default::default(),
             abs_all: true,
             layout_dirty: Default::default(),
+            styled_layout_marks: Vec::new(),
             read_layout: Default::default(),
             abs_memo: Default::default(),
             abs_memo_key: None,

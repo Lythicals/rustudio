@@ -168,6 +168,14 @@ pub struct GuiShare {
     pub custom_sorts: HashMap<Ref, Vec<Ref>>,
     /// Bumped whenever `custom_sorts` changes so cached ScreenGuis re-walk.
     pub custom_sorts_rev: u64,
+    /// Document id that `styled_props` belongs to (prevents stale leaks across Play runs/tests).
+    pub styled_doc: u64,
+    /// Effective styled properties applied by StyleSheets, isolated from DOM
+    /// `Instance.properties` so scripts read own/default values from `inst[k]`
+    /// while layout & painting read the styled values.
+    pub styled_props: Arc<StyledPropMap>,
+    /// Bumped whenever `styled_props` changes so cached ScreenGuis re-walk.
+    pub styled_rev: u64,
     /// A handle adornment is hovered or held (the scripts' hit test).
     pub adorn_hot: bool,
     /// ... and it is a Handles / ArcHandles: the press is processed
@@ -236,6 +244,239 @@ impl Drop for ShareChannel {
         let was = self.0;
         SHARE_CHANNEL.with(|c| c.set(was));
     }
+}
+
+/// Isolated StyleSheet-applied property values per instance Ref.
+pub type StyledPropMap = rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>>;
+
+static STYLED_DOC: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static STYLED_REV: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static HAS_STYLED: [std::sync::atomic::AtomicBool; 3] = [
+    std::sync::atomic::AtomicBool::new(false),
+    std::sync::atomic::AtomicBool::new(false),
+    std::sync::atomic::AtomicBool::new(false),
+];
+
+thread_local! {
+    static ACTIVE_STYLED: std::cell::RefCell<Option<(u64, Arc<StyledPropMap>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard installing the active `GuiShare::styled_props` snapshot for
+/// `doc_id` on this thread (zero-lock when unstyled or already entered).
+pub(crate) struct StyledGuard {
+    prev: Option<Option<(u64, Arc<StyledPropMap>)>>,
+}
+
+impl Drop for StyledGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            ACTIVE_STYLED.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+}
+
+/// Binds the current channel's `styled_props` snapshot for `doc_id` while the
+/// returned guard lives. Re-entrant calls for the same `doc_id` are no-ops.
+#[inline]
+pub(crate) fn enter_styled(doc_id: u64) -> StyledGuard {
+    use std::sync::atomic::Ordering;
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    if !HAS_STYLED[ch].load(Ordering::Acquire) || STYLED_DOC[ch].load(Ordering::Acquire) != doc_id {
+        let need_clear = ACTIVE_STYLED.with(|c| c.borrow().is_some());
+        if !need_clear {
+            return StyledGuard { prev: None };
+        }
+        let prev = ACTIVE_STYLED.with(|c| c.borrow_mut().take());
+        return StyledGuard { prev: Some(prev) };
+    }
+    let already = ACTIVE_STYLED.with(|c| c.borrow().as_ref().is_some_and(|(id, _)| *id == doc_id));
+    if already {
+        return StyledGuard { prev: None };
+    }
+    let snap = {
+        let sh = share();
+        (sh.styled_doc == doc_id && !sh.styled_props.is_empty()).then(|| sh.styled_props.clone())
+    };
+    let next = snap.map(|m| (doc_id, m));
+    let prev = ACTIVE_STYLED.with(|c| std::mem::replace(&mut *c.borrow_mut(), next));
+    StyledGuard { prev: Some(prev) }
+}
+
+/// Applies a batch of styled-property sets and deletions for `doc_id` into
+/// `GuiShare` and bumps `styled_rev` so layout and painting re-walk.
+pub(crate) fn update_styled_props(
+    doc_id: u64,
+    sets: &[(Ref, rbx_dom_weak::Ustr, Variant)],
+    dels: &[(Ref, Option<rbx_dom_weak::Ustr>)],
+) {
+    use std::sync::atomic::Ordering;
+    if sets.is_empty() && dels.is_empty() {
+        return;
+    }
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    let mut sh = share();
+    if sh.styled_doc != doc_id {
+        Arc::make_mut(&mut sh.styled_props).clear();
+        sh.styled_doc = doc_id;
+    }
+    let map = Arc::make_mut(&mut sh.styled_props);
+    for &(r, key) in dels {
+        match key {
+            Some(k) => {
+                if let Some(m) = map.get_mut(&r) {
+                    m.remove(&k);
+                    if m.is_empty() {
+                        map.remove(&r);
+                    }
+                }
+            }
+            None => {
+                map.remove(&r);
+            }
+        }
+    }
+    for (r, k, v) in sets {
+        map.entry(*r).or_default().insert(*k, v.clone());
+    }
+    sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+    let has = !sh.styled_props.is_empty();
+    let rev = sh.styled_rev;
+    STYLED_DOC[ch].store(doc_id, Ordering::Release);
+    HAS_STYLED[ch].store(has, Ordering::Release);
+    STYLED_REV[ch].store(rev, Ordering::Release);
+    // Refresh any active thread-local snapshot for this document immediately.
+    let next = has.then(|| (doc_id, sh.styled_props.clone()));
+    ACTIVE_STYLED.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _)| *id == doc_id) {
+            *slot = next;
+        }
+    });
+}
+
+fn variant_matches_default(own: &Variant, def: &Variant) -> bool {
+    if own == def {
+        return true;
+    }
+    match (own, def) {
+        (Variant::Float32(a), Variant::Float64(b)) => (*a as f64 - *b).abs() <= 1e-5,
+        (Variant::Float64(a), Variant::Float32(b)) => (*a - *b as f64).abs() <= 1e-5,
+        (Variant::Color3(a), Variant::Color3uint8(b)) => {
+            (a.r - b.r as f32 / 255.0).abs() <= 0.004
+                && (a.g - b.g as f32 / 255.0).abs() <= 0.004
+                && (a.b - b.b as f32 / 255.0).abs() <= 0.004
+        }
+        (Variant::Color3uint8(a), Variant::Color3(b)) => {
+            (a.r as f32 / 255.0 - b.r).abs() <= 0.004
+                && (a.g as f32 / 255.0 - b.g).abs() <= 0.004
+                && (a.b as f32 / 255.0 - b.b).abs() <= 0.004
+        }
+        (Variant::Content(a), Variant::ContentId(b)) => a.as_uri().unwrap_or("") == b.as_str(),
+        (Variant::ContentId(a), Variant::Content(b)) => a.as_str() == b.as_uri().unwrap_or(""),
+        (Variant::Content(a), Variant::String(b)) => a.as_uri().unwrap_or("") == b.as_str(),
+        (Variant::String(a), Variant::Content(b)) => a.as_str() == b.as_uri().unwrap_or(""),
+        (Variant::ContentId(a), Variant::String(b)) => a.as_str() == b.as_str(),
+        (Variant::String(a), Variant::ContentId(b)) => a.as_str() == b.as_str(),
+        _ => false,
+    }
+}
+
+fn styled_content_twin(name: &str) -> Option<&'static str> {
+    match name {
+        "Image" => Some("ImageContent"),
+        "HoverImage" => Some("HoverImageContent"),
+        "PressedImage" => Some("PressedImageContent"),
+        "TopImage" => Some("TopImageContent"),
+        "MidImage" => Some("MidImageContent"),
+        "BottomImage" => Some("BottomImageContent"),
+        _ => None,
+    }
+}
+
+fn own_prop_overrides(inst: &rbx_dom_weak::Instance, name: &str) -> bool {
+    let check = |prop_name: &str| -> bool {
+        let Some(k) = rbx_dom_weak::Ustr::from_existing(prop_name) else {
+            return false;
+        };
+        let Some(own_v) = inst.properties.get(&k) else {
+            return false;
+        };
+        let def = doc::class_default(inst.class.as_str(), prop_name)
+            .or_else(|| (prop_name == "Enabled").then_some(Variant::Bool(true)));
+        match def {
+            Some(def_v) => !variant_matches_default(own_v, &def_v),
+            None => true,
+        }
+    };
+    if check(name) {
+        return true;
+    }
+    if let Some(twin) = styled_content_twin(name) {
+        if check(twin) {
+            return true;
+        }
+    }
+    if name == "FontFace" && check("Font") {
+        return true;
+    }
+    false
+}
+
+/// Looks up an active StyleSheet override for `(r, name)` if `r`'s own DOM
+/// property is unset or at its class default.
+#[inline]
+pub(crate) fn styled_override(d: &Document, r: Ref, name: &str) -> Option<Variant> {
+    ACTIVE_STYLED.with(|cell| {
+        let borrow = cell.borrow();
+        let (doc_id, map) = borrow.as_ref()?;
+        if *doc_id != d.id {
+            return None;
+        }
+        let props = map.get(&r)?;
+        let styled_v = rbx_dom_weak::Ustr::from_existing(name)
+            .and_then(|k| props.get(&k))
+            .or_else(|| {
+                styled_content_twin(name)
+                    .and_then(rbx_dom_weak::Ustr::from_existing)
+                    .and_then(|k| props.get(&k))
+            })?;
+        let inst = d.dom.get_by_ref(r)?;
+        if own_prop_overrides(inst, name) {
+            return None;
+        }
+        Some(styled_v.clone())
+    })
+}
+
+/// Effective property read for GUI layout & painting: returns the StyleSheet
+/// styled value when active and not overridden by a non-default own property,
+/// otherwise falls back to `d.prop(r, name)`.
+#[inline]
+pub(crate) fn eff_prop(d: &Document, r: Ref, name: &str) -> Option<Variant> {
+    if let Some(v) = styled_override(d, r, name) {
+        return Some(v);
+    }
+    d.prop(r, name)
+}
+
+/// Whether `(r, name)` has either an explicit DOM property or an active styled value.
+#[inline]
+pub(crate) fn has_eff_prop(d: &Document, r: Ref, name: &str) -> bool {
+    if d.dom
+        .get_by_ref(r)
+        .is_some_and(|i| rbx_dom_weak::Ustr::from_existing(name).is_some_and(|k| i.properties.contains_key(&k)))
+    {
+        return true;
+    }
+    styled_override(d, r, name).is_some()
 }
 
 /// Something for the game to hear about (fired on the client).
@@ -792,9 +1033,10 @@ pub struct Gui {
     /// `UIPageLayout` refs from that revision.
     pages_rev: u64,
     last_pages: Vec<Ref>,
-    /// Last `GuiShare::path2d_rev` and `custom_sorts_rev` seen by `cache_check`.
+    /// Last `GuiShare::path2d_rev`, `custom_sorts_rev`, and `styled_rev` seen by `cache_check`.
     path2d_rev: u64,
     custom_sorts_rev: u64,
+    styled_rev: u64,
 }
 
 /// Everything a draw needs from the editor.
@@ -831,14 +1073,14 @@ pub enum Roots {
 // ------------------------------------------------------------------ helpers
 
 fn udim2(d: &Document, r: Ref, name: &str) -> [f32; 4] {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0; 4],
     }
 }
 
 fn udim(d: &Document, r: Ref, name: &str) -> [f32; 2] {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
         _ => [0.0; 2],
     }
@@ -852,7 +1094,7 @@ pub(crate) fn constraint_bound(bound: f32, scale: f32) -> f32 {
 }
 
 fn vec2(d: &Document, r: Ref, name: &str, default: [f32; 2]) -> [f32; 2] {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::Vector2(v)) => [v.x, v.y],
         _ => default,
     }
@@ -868,7 +1110,7 @@ pub(crate) fn anchor_point(d: &Document, r: Ref) -> [f32; 2] {
 }
 
 fn color(d: &Document, r: Ref, name: &str, default: [f32; 3]) -> [f32; 3] {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::Color3(c)) => [c.r, c.g, c.b],
         Some(Variant::Color3uint8(c)) => {
             [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0]
@@ -878,18 +1120,18 @@ fn color(d: &Document, r: Ref, name: &str, default: [f32; 3]) -> [f32; 3] {
 }
 
 fn num(d: &Document, r: Ref, name: &str, default: f32) -> f32 {
-    f32_of(d.prop(r, name)).unwrap_or(default)
+    f32_of(eff_prop(d, r, name)).unwrap_or(default)
 }
 
 fn boolp(d: &Document, r: Ref, name: &str, default: bool) -> bool {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::Bool(b)) => b,
         _ => default,
     }
 }
 
 fn text_prop(d: &Document, r: Ref, name: &str) -> String {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::String(s)) => s,
         Some(Variant::ContentId(c)) => c.as_str().to_string(),
         Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
@@ -924,7 +1166,7 @@ fn name_of(d: &Document, r: Ref) -> String {
 
 /// Gradient colour and transparency at t (0..1) along a UIGradient.
 fn sample_gradient(d: &Document, g: Ref, t: f32) -> ([f32; 3], f32) {
-    sample_seqs(&d.prop(g, "Color"), &d.prop(g, "Transparency"), t)
+    sample_seqs(&eff_prop(d, g, "Color"), &eff_prop(d, g, "Transparency"), t)
 }
 
 /// Colour and transparency at t (0..1) of a UIGradient's Color and
@@ -1085,7 +1327,7 @@ impl Grad {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
         let offset = vec2(d, g, "Offset", [0.0, 0.0]);
         let (center, dir, full_len) = grad_basis(rect, rot, offset);
-        let (color, transparency) = (d.prop(g, "Color"), d.prop(g, "Transparency"));
+        let (color, transparency) = (eff_prop(d, g, "Color"), eff_prop(d, g, "Transparency"));
         let mut cuts = vec![0.0, 1.0];
         if let Some(Variant::ColorSequence(s)) = &color {
             cuts.extend(s.keypoints.iter().map(|k| k.time));
@@ -1794,7 +2036,7 @@ impl BorderStroke {
         let short = rect.width().min(rect.height());
         // StrokeSizingMode ScaledSize: Thickness is a fraction of the box's
         // shorter side; FixedSize: pixels, grown by UIScale.
-        let per = if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 { short } else { scale };
+        let per = if enum_u32(eff_prop(d, s, "StrokeSizingMode")).unwrap_or(0) == 1 { short } else { scale };
         let th = num(d, s, "Thickness", 1.0) * per;
         if !(th > 0.0) || transparency >= 1.0 {
             return None;
@@ -1803,7 +2045,7 @@ impl BorderStroke {
         let [k, px] = udim(d, s, "BorderOffset");
         let offset = k * short + px * scale;
         // BorderStrokePosition: Outer 0, Center 1, Inner 2.
-        let (shift, outside) = match enum_u32(d.prop(s, "BorderStrokePosition")).unwrap_or(0) {
+        let (shift, outside) = match enum_u32(eff_prop(d, s, "BorderStrokePosition")).unwrap_or(0) {
             1 => (0.0, offset >= 0.0),
             2 => (-th * 0.5, false),
             _ => (th * 0.5, true),
@@ -1812,7 +2054,7 @@ impl BorderStroke {
             stroke: s,
             th,
             shift: shift + offset,
-            join: StrokeJoin::from_enum(enum_u32(d.prop(s, "LineJoinMode")).unwrap_or(0)),
+            join: StrokeJoin::from_enum(enum_u32(eff_prop(d, s, "LineJoinMode")).unwrap_or(0)),
             outside,
             z: num(d, s, "ZIndex", 1.0) as i32,
             transparency,
@@ -2504,7 +2746,7 @@ pub(crate) fn legacy_text_scale(font: &(String, u32, bool)) -> f32 {
 fn font_of(d: &Document, r: Ref) -> (String, u32, bool) {
     let inst = d.dom.get_by_ref(r);
     let has = |n: &str| inst.is_some_and(|i| i.properties.contains_key(&rbx_dom_weak::ustr(n)));
-    let face = || match d.prop(r, "FontFace") {
+    let face = || match eff_prop(d, r, "FontFace") {
         Some(Variant::Font(f)) => Some((
             // Studio writes Gotham (Font.Gotham*) as GothamSSm.json and
             // Arial as Arial.json, families its content doesn't have; it
@@ -2527,6 +2769,11 @@ fn font_of(d: &Document, r: Ref) -> (String, u32, bool) {
             .map(|(n, _)| n.to_string())?;
         Some(legacy_font(&name))
     };
+    if styled_override(d, r, "FontFace").is_some() {
+        if let Some(f) = face() {
+            return f;
+        }
+    }
     if has("FontFace") {
         if let Some(f) = face() {
             return f;
@@ -3750,14 +3997,14 @@ pub fn vf_request_for(d: &Document, r: Ref, size: [u32; 2]) -> Option<rustudio_r
     let fov = fov.to_radians();
     let ambient = color(d, r, "Ambient", [200.0 / 255.0; 3]);
     let light = color(d, r, "LightColor", [140.0 / 255.0; 3]);
-    let mut ldir = rustudio_render::scene::vec3_of(d.prop(r, "LightDirection")).unwrap_or(Vec3::splat(-1.0));
+    let mut ldir = rustudio_render::scene::vec3_of(eff_prop(d, r, "LightDirection")).unwrap_or(Vec3::splat(-1.0));
     let length2 = ldir.length_squared();
     let tolerance = if (length2.abs() + 1.0).is_infinite() { 1.0e-5 } else { (length2.abs() + 1.0) * 1.0e-5 };
     if !(tolerance < length2.abs()) {
         ldir = Vec3::splat(-1.0);
     }
     let bg = color(d, r, "BackgroundColor3", [1.0; 3]);
-    let bt = f32_of(d.prop(r, "BackgroundTransparency")).unwrap_or(0.0).clamp(0.0, 1.0);
+    let bt = f32_of(eff_prop(d, r, "BackgroundTransparency")).unwrap_or(0.0).clamp(0.0, 1.0);
     Some(rustudio_render::render::vf::Request {
         size: [size[0].clamp(1, 4096), size[1].clamp(1, 4096)],
         cam: xf,
@@ -3804,7 +4051,7 @@ pub fn vf_snapshot_size(d: &Document, r: Ref, laid_out: Option<[u32; 2]>) -> [u3
             return [s[0].clamp(1, 512), s[1].clamp(1, 512)];
         }
     }
-    if let Some(Variant::UDim2(u)) = d.prop(r, "Size") {
+    if let Some(Variant::UDim2(u)) = eff_prop(d, r, "Size") {
         let w = if u.x.offset > 0 { u.x.offset as u32 } else { 128 };
         let h = if u.y.offset > 0 { u.y.offset as u32 } else { 128 };
         return [w.clamp(1, 512), h.clamp(1, 512)];
@@ -5304,6 +5551,7 @@ pub(super) fn note_text_pass(ctx: &egui::Context) {
 /// with the face the walk last used for this font, else the default face.
 /// None before the GUI has drawn any text.
 pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> Option<[f32; 2]> {
+    let _styled = enter_styled(d.id);
     let ctx = TEXT_CTX.get()?;
     let font = font_of(d, r);
     let (family, em) = {
@@ -5441,6 +5689,7 @@ pub(crate) fn layout_slots(
     size: [f32; 2],
     scale: f32,
 ) -> (HashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
+    let _styled = enter_styled(d.id);
     let mut gui = Gui::default();
     let ctx = egui::Context::default();
     let cam = Camera::default();
@@ -5462,6 +5711,7 @@ pub(crate) fn layout_slots(
 
 /// Grows the requested axes from a resolved box, including a grid cell.
 pub(crate) fn grow_axes(d: &Document, r: Ref, size: [f32; 2], scale: f32, auto: u32, room: f32) -> [f32; 2] {
+    let _styled = enter_styled(d.id);
     let mut sizer = walk::Sizer::new(d, FaceText);
     let c = sizer.content_size_in(r, egui::vec2(size[0], size[1]), scale, auto, 0, room);
     [
@@ -5477,7 +5727,8 @@ pub(crate) fn grow_axes(d: &Document, r: Ref, size: [f32; 2], scale: f32, auto: 
 /// worker the walk's boxes reach scripts a step later, and it read 0).
 /// The walk's rules (`walk::Sizer`) with the text faces available to scripts.
 pub fn auto_grow_now(d: &Document, r: Ref, size: [f32; 2], parent: [f32; 2], position: [f32; 2], scale: f32) -> Option<[f32; 2]> {
-    let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
+    let _styled = enter_styled(d.id);
+    let auto = enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
     Some(grow_axes(d, r, size, scale, auto, parent[0] - position[0]))
 }
 

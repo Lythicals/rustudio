@@ -305,8 +305,13 @@ impl FontCell {
             path = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.05);
         }
         let bounds = path.control_box().expand();
-        let width = bounds.width() as u16;
-        let height = bounds.height() as u16;
+        let max_w = atlas.size()[0];
+        let max_h = atlas.max_height_px();
+        let bw = bounds.width();
+        let bh = bounds.height();
+        let oversized = !bw.is_finite() || !bh.is_finite() || bw > max_w as f64 || bh > max_h as f64;
+        let width = if oversized { 0 } else { bw as u16 };
+        let height = if oversized { 0 } else { bh as u16 };
 
         let uv_rect = if width == 0 || height == 0 {
             UvRect::default()
@@ -452,8 +457,13 @@ impl FontCell {
             }
         }
         let bounds = bounds?.expand();
-        let width = bounds.width() as u16;
-        let height = bounds.height() as u16;
+        let max_w = atlas.size()[0];
+        let max_h = atlas.max_height_px();
+        let bw = bounds.width();
+        let bh = bounds.height();
+        let oversized = !bw.is_finite() || !bh.is_finite() || bw > max_w as f64 || bh > max_h as f64;
+        let width = if oversized { 0 } else { bw as u16 };
+        let height = if oversized { 0 } else { bh as u16 };
 
         let uv_rect = if width == 0 || height == 0 {
             UvRect::default()

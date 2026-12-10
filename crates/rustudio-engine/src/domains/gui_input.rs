@@ -1747,6 +1747,101 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // Publish StyleSheet styled-property deltas into GuiShare's isolated overlay
+    // so gui.rs / gui_walk.rs / runtime_ext::abs_now read styled values while DOM
+    // Instance.properties remains unmutated for scripts.
+    g.set(
+        "style_sync_overlay",
+        lua.create_function(
+            |lua,
+             (set_insts, set_keys, set_vals, del_insts, del_keys): (
+                Option<Table>,
+                Option<Table>,
+                Option<Table>,
+                Option<Table>,
+                Option<Table>,
+            )| {
+                let mut sets: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
+                let mut dels: Vec<(Ref, Option<rbx_dom_weak::Ustr>)> = Vec::new();
+                let mut marks: Vec<rustudio_core::doc::Mark> = Vec::new();
+                let doc_id = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    if let (Some(insts), Some(keys), Some(vals)) = (set_insts, set_keys, set_vals) {
+                        let n = insts.raw_len();
+                        sets.reserve(n);
+                        for i in 1..=n {
+                            let Ok(iv) = insts.raw_get::<Value>(i) else { continue };
+                            let Some(r) = opt_inst(&iv) else { continue };
+                            let Ok(k_str) = keys.raw_get::<String>(i) else { continue };
+                            let Ok(val) = vals.raw_get::<Value>(i) else { continue };
+                            let Some(cls) = d.class_of(r) else { continue };
+                            let Some(canon) = style_prop_target_for(cls.as_str(), &k_str) else { continue };
+                            let desc: Option<(&str, VariantType, Option<String>)> =
+                                if let Some((ck, dt, ro)) = prop_desc(cls.as_str(), canon) {
+                                    if ro {
+                                        None
+                                    } else {
+                                        match dt {
+                                            rbx_reflection::DataType::Value(t) => Some((ck, t, None)),
+                                            rbx_reflection::DataType::Enum(e) => Some((ck, VariantType::Enum, Some(e.to_owned()))),
+                                            _ => None,
+                                        }
+                                    }
+                                } else if let Some(s) = stored(cls.as_str(), canon) {
+                                    Some((s.1, s.2, (!s.3.is_empty()).then(|| s.3.to_string())))
+                                } else if cls.as_str() == "Path2D" {
+                                    match canon {
+                                        "Closed" | "Visible" => Some((canon, VariantType::Bool, None)),
+                                        "Color3" => Some((canon, VariantType::Color3, None)),
+                                        "Thickness" => Some((canon, VariantType::Float32, None)),
+                                        "ZIndex" => Some((canon, VariantType::Int32, None)),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                            let Some((ck, vt, en_owned)) = desc else { continue };
+                            let existing = d.prop(r, ck);
+                            if let Ok(var) = lua_to_variant(ck, &val, vt, en_owned.as_deref(), existing.as_ref()) {
+                                let uk = rbx_dom_weak::ustr(ck);
+                                sets.push((r, uk, var));
+                                marks.push(rustudio_core::doc::Mark::Prop(r, uk));
+                            }
+                        }
+                    }
+                    if let (Some(insts), Some(keys)) = (del_insts, del_keys) {
+                        let n = insts.raw_len();
+                        dels.reserve(n);
+                        for i in 1..=n {
+                            let Ok(iv) = insts.raw_get::<Value>(i) else { continue };
+                            let Some(r) = opt_inst(&iv) else { continue };
+                            let k_opt = match keys.raw_get::<Value>(i) {
+                                Ok(Value::String(s)) => {
+                                    let st = s.to_str()?;
+                                    if st.is_empty() { None } else { Some(rbx_dom_weak::ustr(&st)) }
+                                }
+                                _ => None,
+                            };
+                            match k_opt {
+                                Some(uk) => marks.push(rustudio_core::doc::Mark::Prop(r, uk)),
+                                None => marks.push(rustudio_core::doc::Mark::Tree(r)),
+                            }
+                            dels.push((r, k_opt));
+                        }
+                    }
+                    d.id
+                };
+                if !sets.is_empty() || !dels.is_empty() {
+                    crate::gui::update_styled_props(doc_id, &sets, &dels);
+                    if let Ok(mut w) = world(lua) {
+                        crate::runtime::ext::note_styled_marks(&mut w, &marks);
+                    }
+                }
+                Ok(())
+            },
+        )?,
+    )?;
     // Style application depends on the linked roots and their sheets, not
     // on edits elsewhere in the DataModel. Track linked UI trees separately
     // from watched StyleSheets so UI-only edits (e.g. Esc menu toggle) keep
