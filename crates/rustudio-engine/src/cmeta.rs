@@ -484,6 +484,9 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
             if results > 0 {
                 return results;
             }
+            if results == -3 {
+                return 0;
+            }
             handled = results == 0;
         }
         if !handled {

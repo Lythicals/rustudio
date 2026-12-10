@@ -2650,6 +2650,76 @@ impl Lua {
         (*extra).app_data.try_with_mut(f)
     }
 
+    /// rustudio: O(1) fixed-slot immutable app-data access directly from a raw `lua_State`,
+    /// bypassing `Lua::get_or_init_from_ptr`, `ReentrantMutex`, `TypeId` lookup, and downcast.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn rs_fast_app_ref<const SLOT: usize, T: 'static, R>(
+        state: *mut ffi::lua_State,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        let extra = ExtraData::get(state);
+        (*extra).app_data.try_with_fast_ref::<SLOT, T, R>(f)
+    }
+
+    /// rustudio: O(1) fixed-slot mutable app-data access directly from a raw `lua_State`,
+    /// bypassing `Lua::get_or_init_from_ptr`, `ReentrantMutex`, `TypeId` lookup, and downcast.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn rs_fast_app_mut<const SLOT: usize, T: 'static, R>(
+        state: *mut ffi::lua_State,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let extra = ExtraData::get(state);
+        (*extra).app_data.try_with_fast_mut::<SLOT, T, R>(f)
+    }
+
+    /// rustudio: auxiliary ref-thread `lua_State` for direct `lua_xpush` of `Function::rs_ref_index()`.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn rs_ref_thread(state: *mut ffi::lua_State) -> *mut ffi::lua_State {
+        (*ExtraData::get(state)).ref_thread
+    }
+
+    /// rustudio: O(1) fixed-slot immutable app-data access from `&Lua` on the VM thread.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn with_fast_slot_ref<const SLOT: usize, T: 'static, R>(
+        &self,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        let extra = (*self.raw.data_ptr()).extra.get();
+        (*extra).app_data.try_with_fast_ref::<SLOT, T, R>(f)
+    }
+
+    /// rustudio: O(1) fixed-slot mutable app-data access from `&Lua` on the VM thread.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn with_fast_slot_mut<const SLOT: usize, T: 'static, R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let extra = (*self.raw.data_ptr()).extra.get();
+        (*extra).app_data.try_with_fast_mut::<SLOT, T, R>(f)
+    }
+
+    /// rustudio: pins the Luau function at `idx` of `state` into an `mlua::Function`
+    /// directly on the VM thread without taking `ReentrantMutex`.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn rs_func_from_stack(state: *mut ffi::lua_State, idx: c_int) -> Option<Function> {
+        if ffi::lua_type(state, idx) != ffi::LUA_TFUNCTION {
+            return None;
+        }
+        let extra = ExtraData::get(state);
+        ffi::lua_xpush(state, (*extra).ref_thread, idx);
+        let index = (*extra).try_ref_stack_pop().ok()?;
+        Some(Function(crate::types::ValueRef::new_with_weak(
+            (*extra).weak.assume_init_ref().clone(),
+            index,
+        )))
+    }
+
     /// rustudio: reads a non-Copy mlua userdata `T` at `idx` of `state` in place (zero registry ref).
     #[doc(hidden)]
     pub unsafe fn peek_userdata_scoped<T: UserData + 'static, R>(

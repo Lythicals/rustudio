@@ -312,6 +312,10 @@ pub struct World {
     /// `ext::fire_layout_changes` compares the new layout with.
     pub text_seen: HashMap<Ref, [f32; 2]>,
     pub viewport_seen: Option<[f32; 2]>,
+    /// 1-entry cache for `Model:GetPivot()` keyed by `(ref, doc.revision)`.
+    pub(crate) pivot_cache: std::cell::Cell<(Ref, u64, Xform)>,
+    /// 1-entry cache for offline `GuiBase2d.AbsoluteSize/Position/Rotation` when `gui_layout_gen == 0`.
+    pub(crate) abs_fast_cache: Option<(Ref, u64, [u32; 2], ext::DeviceInput, u64, ext::AbsBox)>,
     /// The simulated device and its pad as scripts last saw them
     /// (`ext::fire_device_changes`), and a CurrentScreenOrientation change
     /// due next frame.
@@ -1064,6 +1068,45 @@ impl Signals {
             })
         })
     }
+
+    /// Whether `cur` has any active ancestry listener (`DescendantAdded`/`DescendantRemoving`,
+    /// plus `ChildAdded`/`ChildRemoved` when `direct` is true) in `conns` or `waiters`.
+    #[inline]
+    pub(crate) fn has_ancestry_listeners(&self, cur: Ref, direct: bool) -> bool {
+        let k_da = rustudio_core::ukey!("DescendantAdded");
+        let k_dr = rustudio_core::ukey!("DescendantRemoving");
+        if self.conns.get(&(cur, k_da)).is_some_and(|v| !v.is_empty())
+            || self.conns.get(&(cur, k_dr)).is_some_and(|v| !v.is_empty())
+        {
+            return true;
+        }
+        if direct {
+            let k_ca = rustudio_core::ukey!("ChildAdded");
+            let k_cr = rustudio_core::ukey!("ChildRemoved");
+            if self.conns.get(&(cur, k_ca)).is_some_and(|v| !v.is_empty())
+                || self.conns.get(&(cur, k_cr)).is_some_and(|v| !v.is_empty())
+            {
+                return true;
+            }
+        }
+        if !self.waiters.is_empty() {
+            if self.waiters.get(&(cur, k_da)).is_some_and(|v| !v.is_empty())
+                || self.waiters.get(&(cur, k_dr)).is_some_and(|v| !v.is_empty())
+            {
+                return true;
+            }
+            if direct {
+                let k_ca = rustudio_core::ukey!("ChildAdded");
+                let k_cr = rustudio_core::ukey!("ChildRemoved");
+                if self.waiters.get(&(cur, k_ca)).is_some_and(|v| !v.is_empty())
+                    || self.waiters.get(&(cur, k_cr)).is_some_and(|v| !v.is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// After a connection or waiter on `r` went away: with none left, `r` is
@@ -1345,6 +1388,8 @@ impl World {
             text_seen: HashMap::new(),
             viewport_seen: None,
             device_seen: None,
+            pivot_cache: std::cell::Cell::new((Ref::none(), u64::MAX, Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY })),
+            abs_fast_cache: None,
             pad_seen: None,
             orientation_due: false,
             kbm_seen: None,
@@ -1432,20 +1477,44 @@ impl World {
 
     fn note_listener(&mut self, r: Ref, seed_box: bool) {
         let first = self.listening.insert(r);
-        if self.destroyed.contains(&r) {
+        if !self.destroyed.is_empty() && self.destroyed.contains(&r) {
             return;
         }
-        if self.gui_listening.contains(&r) {
+        if !self.gui_listening.is_empty() && self.gui_listening.contains(&r) {
             if seed_box {
                 ext::seed_unlaid(self, r);
             }
             return;
         }
-        if self.layout_listening.contains(&r) {
+        if !self.layout_listening.is_empty() && self.layout_listening.contains(&r) {
             return;
         }
         let Some(class) = self.d().class_of(r) else { return };
-        if doc::is_a(&class, "GuiBase2d") {
+        // Direct-mapped cache for GuiBase2d (1) / UIGridStyleLayout (2) / other (0),
+        // avoiding two api::is_a HashMap walks on every BindableEvent/RunService/Part Connect.
+        const SLOTS: usize = 64;
+        thread_local! {
+            static GUI_CLASS_CACHE: [std::cell::Cell<(usize, u8)>; SLOTS] =
+                const { [const { std::cell::Cell::new((0, 0)) }; SLOTS] };
+        }
+        let cid = class.as_str().as_ptr() as usize;
+        let slot = (cid >> 4) & (SLOTS - 1);
+        let kind = GUI_CLASS_CACHE.with(|cache| {
+            let (k, v) = cache[slot].get();
+            if k == cid {
+                return v;
+            }
+            let v = if doc::is_a(&class, "GuiBase2d") {
+                1
+            } else if doc::is_a(&class, "UIGridStyleLayout") {
+                2
+            } else {
+                0
+            };
+            cache[slot].set((cid, v));
+            v
+        });
+        if kind == 1 {
             self.gui_listening.insert(r);
             if class == "ScrollingFrame" {
                 self.scroll_listening.insert(r);
@@ -1459,20 +1528,50 @@ impl World {
             if self.side == Side::Client || self.mode == RunMode::Edit {
                 self.listen_new.insert(r);
             }
-        } else if doc::is_a(&class, "UIGridStyleLayout") {
+        } else if kind == 2 {
             self.layout_listening.insert(r);
         }
     }
 
+    /// Whether any registered `class_signals` watch matches `class` (cached per `Ustr`).
+    #[inline]
+    pub(crate) fn watches_class(&mut self, class: rbx_dom_weak::Ustr) -> bool {
+        for (classes, cache) in self.class_watches.iter_mut() {
+            let hit = *cache
+                .entry(class)
+                .or_insert_with(|| classes.iter().any(|c| doc::is_a(&class, c)));
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+
     fn forget_layout_listener(&mut self, r: Ref) {
-        self.gui_listening.remove(&r);
-        self.scroll_listening.remove(&r);
-        self.text_listening.remove(&r);
-        self.text_seen.remove(&r);
-        self.layout_listening.remove(&r);
-        self.layout_content.remove(&r);
-        self.listen_new.remove(&r);
-        self.abs_laid.remove(&r);
+        if !self.gui_listening.is_empty() {
+            self.gui_listening.remove(&r);
+        }
+        if !self.scroll_listening.is_empty() {
+            self.scroll_listening.remove(&r);
+        }
+        if !self.text_listening.is_empty() {
+            self.text_listening.remove(&r);
+        }
+        if !self.text_seen.is_empty() {
+            self.text_seen.remove(&r);
+        }
+        if !self.layout_listening.is_empty() {
+            self.layout_listening.remove(&r);
+        }
+        if !self.layout_content.is_empty() {
+            self.layout_content.remove(&r);
+        }
+        if !self.listen_new.is_empty() {
+            self.listen_new.remove(&r);
+        }
+        if !self.abs_laid.is_empty() {
+            self.abs_laid.remove(&r);
+        }
     }
 
     pub fn conn_seq(&self) -> u64 {
@@ -1879,24 +1978,22 @@ impl UserData for LConn {
                                 let p = ffi::lua_touserdatatagged(l, 1, crate::ltypes::CONN_TAG) as *const LConn;
                                 if !p.is_null() {
                                     let conn = p.read_unaligned();
-                                    let lua = Lua::get_or_init_from_ptr(l);
-                                    let res = lua.with_app_data_mut::<Signals, _>(|s| {
+                                    let res = Lua::rs_fast_app_mut::<SLOT_SIGNALS, Signals, _>(l, |s| {
                                         let mut e = s.remove_conn_by_id(&conn.key, conn.id);
                                         if conn.key.1 == rustudio_core::ukey!("AncestryChanged") {
                                             e |= s.remove_connections(&conn.key, true, |c| c.id == conn.id);
                                         }
-                                        e
+                                        if e {
+                                            !s.has_listener(conn.key.0)
+                                                && !s.destroyed_ancestry.contains_key(&conn.key.0)
+                                        } else {
+                                            false
+                                        }
                                     });
-                                    if let Some(empty) = res {
-                                        if empty {
-                                            lua.with_app_data_mut::<World, _>(|w| {
-                                                if w.listening.contains(&conn.key.0)
-                                                    && lua.with_app_data_ref::<Signals, _>(|s| {
-                                                        !s.has_listener(conn.key.0)
-                                                            && !s.destroyed_ancestry.contains_key(&conn.key.0)
-                                                    }).unwrap_or(false)
-                                                {
-                                                    w.listening.remove(&conn.key.0);
+                                    if let Some(prune) = res {
+                                        if prune {
+                                            Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                                                if w.listening.remove(&conn.key.0) {
                                                     w.forget_layout_listener(conn.key.0);
                                                 }
                                             });
@@ -3672,7 +3769,8 @@ pub(crate) fn typed_write_direct(
     }
     let Some((ty, _)) = info.ty else { return false };
     let Some(inst) = w.d().dom.get_by_ref(r) else { return false };
-    // Fast in-place String write (reuses existing String capacity, zero heap allocation!).
+    // Fast in-place String write (reuses existing String capacity, zero heap allocation;
+    // also handles first-time insert on newly created quiet GUI/Value instances).
     if let (VariantType::String, FastVal::Str(b)) = (ty, val) {
         if matches!(inst.properties.get(&info.canon), Some(Variant::String(s)) if s.as_bytes() == b) {
             return true;
@@ -3682,11 +3780,24 @@ pub(crate) fn typed_write_direct(
         }
         let Ok(text) = std::str::from_utf8(b) else { return false };
         let d = w.dm();
-        if let Some(Variant::String(slot)) = d.dom.get_by_ref_mut(r).and_then(|i| i.properties.get_mut(&info.canon)) {
-            slot.clear();
-            slot.push_str(text);
-            d.mark_prop(r, info.canon);
-            return true;
+        if let Some(i) = d.dom.get_by_ref_mut(r) {
+            if let Some(Variant::String(slot)) = i.properties.get_mut(&info.canon) {
+                slot.clear();
+                slot.push_str(text);
+                d.mark_prop(r, info.canon);
+                return true;
+            }
+            if !info.acts
+                && matches!(
+                    class,
+                    "Frame" | "TextLabel" | "TextButton" | "ImageLabel" | "ImageButton"
+                        | "ScrollingFrame" | "CanvasGroup" | "Folder" | "StringValue"
+                )
+            {
+                i.properties.insert(info.canon, Variant::String(text.to_string()));
+                d.mark_prop(r, info.canon);
+                return true;
+            }
         }
         return false;
     }
@@ -3747,7 +3858,41 @@ pub(crate) fn typed_write_direct(
             return false;
         }
     }
-    store_in_place(w, r, info.canon, &value)
+    if store_in_place(w, r, info.canon, &value) {
+        return true;
+    }
+    if !info.acts
+        && matches!(
+            class,
+            "Frame"
+                | "TextLabel"
+                | "TextButton"
+                | "ImageLabel"
+                | "ImageButton"
+                | "ScrollingFrame"
+                | "CanvasGroup"
+                | "Folder"
+                | "UIListLayout"
+                | "UIGridLayout"
+                | "UIPadding"
+                | "UICorner"
+                | "UIStroke"
+                | "IntValue"
+                | "NumberValue"
+                | "BoolValue"
+                | "Color3Value"
+                | "Vector3Value"
+                | "CFrameValue"
+        )
+    {
+        let d = w.dm();
+        if let Some(i) = d.dom.get_by_ref_mut(r) {
+            i.properties.insert(info.canon, value);
+            d.mark_prop(r, info.canon);
+            return true;
+        }
+    }
+    false
 }
 
 /// Replaces a property's stored (or class-shared) value with `value`,
@@ -3766,7 +3911,9 @@ fn store_in_place(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, value: &Varian
         (slot, value) => *slot = value.clone(),
     }
     d.mark_prop(r, key);
-    mirror_vf_camera(w, r, key.as_str());
+    if !w.vf_cameras.is_empty() || key == "CurrentCamera" {
+        mirror_vf_camera(w, r, key.as_str());
+    }
     if w.side == Side::Server && w.has_peer {
         w.record(RepOp::Prop(r, key.as_str().to_string()));
     }
@@ -7353,43 +7500,88 @@ pub fn process_start() -> Instant {
 
 /// A BasePart's pivot (Roblox): its CFrame · PivotOffset.
 fn part_pivot(d: &Document, r: Ref) -> Option<Xform> {
-    let Some(Variant::CFrame(cf)) = d.prop(r, "CFrame") else {
-        return None;
+    static KEYS: std::sync::LazyLock<[rbx_dom_weak::Ustr; 2]> =
+        std::sync::LazyLock::new(|| [ustr("CFrame"), ustr("PivotOffset")]);
+    let [k_cframe, k_offset] = *KEYS;
+    let inst = d.dom.get_by_ref(r)?;
+    let cf = match inst.properties.get(&k_cframe) {
+        Some(Variant::CFrame(cf)) => *cf,
+        Some(_) => return None,
+        None => match d.prop_key(r, k_cframe) {
+            Some(Variant::CFrame(cf)) => cf,
+            _ => return None,
+        },
     };
     let frame = Xform::from_cframe(&cf);
-    Some(match d.prop(r, "PivotOffset") {
-        Some(Variant::CFrame(o)) => compose(&frame, &Xform::from_cframe(&o)),
-        _ => frame,
+    Some(match inst.properties.get(&k_offset) {
+        Some(Variant::CFrame(o)) => compose(&frame, &Xform::from_cframe(o)),
+        Some(_) => frame,
+        None => match d.prop_key(r, k_offset) {
+            Some(Variant::CFrame(o)) => compose(&frame, &Xform::from_cframe(&o)),
+            _ => frame,
+        },
     })
 }
 
 pub(crate) fn model_pivot(w: &World, r: Ref) -> Xform {
     // Roblox: the PrimaryPart's pivot (CFrame · PivotOffset), else the
     // model's own WorldPivotData, else the centre of its parts' bounds.
-    // (Keys interned once: interning them per read was a fifth of a
-    // ten-part model's GetPivot.)
     static KEYS: std::sync::LazyLock<[rbx_dom_weak::Ustr; 4]> =
         std::sync::LazyLock::new(|| [ustr("PrimaryPart"), ustr("WorldPivotData"), ustr("CFrame"), ustr("Size")]);
     let [k_primary, k_pivot, k_cframe, k_size] = *KEYS;
     let d = w.d();
-    if let Some(Variant::Ref(pp)) = d.prop_key(r, k_primary) {
-        if let Some(pivot) = part_pivot(d, pp) {
-            return pivot;
+    let rev = d.revision;
+    let (cr, crev, cxf) = w.pivot_cache.get();
+    if cr == r && crev == rev {
+        return cxf;
+    }
+    let Some(root_inst) = d.dom.get_by_ref(r) else {
+        return Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+    };
+    if let Some(Variant::Ref(pp)) = root_inst.properties.get(&k_primary) {
+        if pp.is_some() {
+            if let Some(pivot) = part_pivot(d, *pp) {
+                w.pivot_cache.set((r, rev, pivot));
+                return pivot;
+            }
         }
     }
-    if let Some(Variant::OptionalCFrame(Some(cf))) = d
-        .dom
-        .get_by_ref(r)
-        .and_then(|i| i.properties.get(&k_pivot).cloned())
-    {
-        return Xform::from_cframe(&cf);
+    if let Some(Variant::OptionalCFrame(Some(cf))) = root_inst.properties.get(&k_pivot) {
+        let xf = Xform::from_cframe(cf);
+        w.pivot_cache.set((r, rev, xf));
+        return xf;
     }
-    // Studio's fallback: the centre
-    // of the parts' boxes (each part's half size through |R|), measured in
-    // the world frame when there is no PrimaryPart (identity rotation).
+    // Studio's fallback: the centre of the parts' boxes (stack walk to avoid VecDeque heap alloc).
     let (mut mn, mut mx) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     let mut any = false;
-    for i in d.dom.descendants_of(r) {
+    let mut small_stack = [Ref::none(); 32];
+    let mut sp = 0usize;
+    let mut overflow: Vec<Ref> = Vec::new();
+    for &c in root_inst.children() {
+        if sp < 32 {
+            small_stack[sp] = c;
+            sp += 1;
+        } else {
+            overflow.push(c);
+        }
+    }
+    while let Some(cur) = if !overflow.is_empty() {
+        overflow.pop()
+    } else if sp > 0 {
+        sp -= 1;
+        Some(small_stack[sp])
+    } else {
+        None
+    } {
+        let Some(i) = d.dom.get_by_ref(cur) else { continue };
+        for &c in i.children() {
+            if sp < 32 {
+                small_stack[sp] = c;
+                sp += 1;
+            } else {
+                overflow.push(c);
+            }
+        }
         if i.class == "Part" || doc::is_a(&i.class, "BasePart") {
             let cf = match i.properties.get(&k_cframe) {
                 Some(Variant::CFrame(cf)) => Some(*cf),
@@ -7421,10 +7613,12 @@ pub(crate) fn model_pivot(w: &World, r: Ref) -> Xform {
             }
         }
     }
-    Xform {
+    let out = Xform {
         pos: if any { (mn + mx) * 0.5 } else { Vec3::ZERO },
         rot: glam::Mat3::IDENTITY,
-    }
+    };
+    w.pivot_cache.set((r, rev, out));
+    out
 }
 
 fn primary_part_frame(lua: &Lua, model: Ref, method: &str) -> mlua::Result<(Ref, Xform)> {
@@ -10085,28 +10279,65 @@ impl Runtime {
                     if !p.is_null() {
                         if let Ok(raw_cls) = std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)) {
                             let class = raw_cls.split('\0').next().unwrap_or(raw_cls);
-                            if !security::has_create_restriction(class)
-                                && doc::is_script_creatable(class)
-                            {
-                                let lua = Lua::get_or_init_from_ptr(l);
-                                let created = lua.with_app_data_mut::<World, _>(|w| {
+                            // Direct-mapped cache for creatable class check + pre-interned Ustr,
+                            // avoiding security + api HashMap lookups on every Instance.new().
+                            const CLS_SLOTS: usize = 64;
+                            thread_local! {
+                                static CREATABLE_CACHE: [std::cell::Cell<(usize, u8, Option<rbx_dom_weak::Ustr>)>; CLS_SLOTS] =
+                                    const { [const { std::cell::Cell::new((0, 0, None)) }; CLS_SLOTS] };
+                            }
+                            // Luau interns strings, so `p as usize` is stable for live interned strings;
+                            // compare against the stored Ustr text to guard against GC address reuse.
+                            let key_ptr = if raw_cls.len() == class.len() { p as usize } else { 0 };
+                            let cached_u = if key_ptr != 0 {
+                                let slot = (key_ptr >> 4) & (CLS_SLOTS - 1);
+                                CREATABLE_CACHE.with(|cache| {
+                                    let (k, ok, u) = cache[slot].get();
+                                    if k == key_ptr {
+                                        match (ok, u) {
+                                            (1, Some(u)) if u.as_str() == class => Some(Some(u)),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else {
+                                None
+                            };
+                            let class_u = match cached_u {
+                                Some(opt) => opt,
+                                None => {
+                                    let ok = !security::has_create_restriction(class)
+                                        && doc::is_script_creatable(class);
+                                    let u = ok.then(|| ustr(class));
+                                    if key_ptr != 0 && ok {
+                                        let slot = (key_ptr >> 4) & (CLS_SLOTS - 1);
+                                        CREATABLE_CACHE.with(|cache| {
+                                            cache[slot].set((key_ptr, 1, u));
+                                        });
+                                    }
+                                    u
+                                }
+                            };
+                            if let Some(class_u) = class_u {
+                                let created = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
                                     if w.authority.server {
                                         return None;
                                     }
-                                    let r = w.dm().dom.insert(
-                                        Ref::none(),
-                                        InstanceBuilder::new(class).with_name(doc::default_instance_name(class)),
-                                    );
+                                    let name = doc::default_instance_name(class_u.as_str());
+                                    let r = w.dm().dom.insert_leaf(Ref::none(), class_u, name.to_string());
                                     w.structure_changed = true;
-                                    Some((r, ustr(class)))
+                                    Some(r)
                                 }).flatten();
-                                if let Some((r, class_u)) = created {
+                                if let Some(r) = created {
                                     if ffi::lua_mainthread(l) != l {
+                                        let lua = Lua::get_or_init_from_ptr(l);
                                         let _ = lua.with_current_state(l, || {
                                             let _ = domains::assets_cloud::scene::track_instance(lua, r);
                                         });
                                     }
-                                    let slot = lua.with_app_data_mut::<Cache, _>(|c| {
+                                    let slot = Lua::rs_fast_app_mut::<SLOT_CACHE, Cache, _>(l, |c| {
                                         c.next_slot += 1;
                                         let slot = c.next_slot;
                                         c.slots.insert(r, slot);
@@ -10128,6 +10359,7 @@ impl Runtime {
                                             return 1;
                                         }
                                     }
+                                    let lua = Lua::get_or_init_from_ptr(l);
                                     if let Ok(v) = inst_value(lua, r) {
                                         let pushed = lua.exec_raw_lua(|raw| {
                                             let cur = raw.state();
@@ -10277,17 +10509,17 @@ impl Runtime {
                     for i in 1..=n {
                         ffi::lua_xpush(l, co, i);
                     }
-                    let lua = Lua::get_or_init_from_ptr(l);
-                    let outermost = begin_budget(lua);
+                    let outermost = begin_budget_raw(l);
                     let mut nres: std::ffi::c_int = 0;
                     let st = ffi::lua_resume(co, l, n - 1, &mut nres);
                     if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
                         ffi::lua_settop(co, 0);
                     }
                     if outermost {
-                        end_budget(lua);
+                        end_budget_raw(l);
                     }
                     if st != ffi::LUA_OK && st != ffi::LUA_YIELD {
+                        let lua = Lua::get_or_init_from_ptr(l);
                         let err = lua.exec_raw_lua(|raw| raw.rs_pop_error(co, st));
                         let th_opt = lua.exec_raw_lua(|raw| {
                             let cur = raw.state();
@@ -10349,10 +10581,9 @@ impl Runtime {
                     && !crate::script_profiler::on()
                 {
                     ffi::luaL_checkstack(l, 3, std::ptr::null());
-                    let lua = Lua::get_or_init_from_ptr(l);
                     let co = ffi::lua_newthread(l);
                     ffi::lua_xpush(l, co, 1);
-                    let slot = lua.with_app_data_mut::<Sched, _>(|s| {
+                    let slot = Lua::rs_fast_app_mut::<SLOT_SCHED, Sched, _>(l, |s| {
                         let slot = s.alloc_slot();
                         s.push_deferred_slot(co, slot);
                         slot
@@ -10417,12 +10648,11 @@ impl Runtime {
                     && !crate::script_profiler::on()
                 {
                     let t = ffi::lua_tonumber(l, 1);
-                    let lua = Lua::get_or_init_from_ptr(l);
-                    if let Some(now) = lua.with_app_data_ref::<World, _>(|w| w.time) {
+                    if let Some(now) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.time) {
                         ffi::luaL_checkstack(l, 3, std::ptr::null());
                         let co = ffi::lua_newthread(l);
                         ffi::lua_xpush(l, co, 2);
-                        let slot = lua.with_app_data_mut::<Sched, _>(|s| {
+                        let slot = Lua::rs_fast_app_mut::<SLOT_SCHED, Sched, _>(l, |s| {
                             let slot = s.alloc_slot();
                             s.schedule_slot(now, t, co, slot, Some(Vec::new()));
                             slot
@@ -10519,13 +10749,11 @@ impl Runtime {
                 if n == 1 && ffi::lua_type(l, 1) == ffi::LUA_TTHREAD {
                     let co = ffi::lua_tothread(l, 1);
                     let tptr = co as usize;
-                    let lua = Lua::get_or_init_from_ptr(l);
-                    let no_waiter = lua
-                        .with_app_data_ref::<Signals, _>(|s| {
-                            s.waiter_threads.is_empty() || !s.waiter_threads.contains_key(&tptr)
-                        })
-                        .unwrap_or(false);
-                    let no_invoke = lua
+                    let no_waiter = Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| {
+                        s.waiter_threads.is_empty() || !s.waiter_threads.contains_key(&tptr)
+                    })
+                    .unwrap_or(false);
+                    let no_invoke = Lua::get_or_init_from_ptr(l)
                         .with_app_data_ref::<Invokes, _>(|inv| inv.waiting.is_empty())
                         .unwrap_or(true);
                     let st = ffi::lua_costatus(l, co);
@@ -10533,7 +10761,9 @@ impl Runtime {
                         && no_invoke
                         && (st == ffi::LUA_COSUS || st == ffi::LUA_COFIN || st == ffi::LUA_COERR)
                     {
-                        if let Some(Some(freed_slot)) = lua.with_app_data_mut::<Sched, _>(|s| s.cancel_thread_ptr(tptr)) {
+                        if let Some(Some(freed_slot)) =
+                            Lua::rs_fast_app_mut::<SLOT_SCHED, Sched, _>(l, |s| s.cancel_thread_ptr(tptr))
+                        {
                             if let Some(slot) = freed_slot {
                                 ffi::lua_pushnil(l);
                                 ffi::lua_rawseti(l, ffi::lua_upvalueindex(2), slot as _);
@@ -13537,11 +13767,21 @@ fn child_wait_tick(lua: &Lua, th: Thread, mut cw: Box<ChildWait>) {
     s.schedule_child_wait(now, th, cw);
 }
 
+/// Fixed AppData slot indices for O(1) VM-thread access via `Lua::rs_fast_app_*`.
+pub(crate) const SLOT_WORLD: usize = 0;
+pub(crate) const SLOT_CACHE: usize = 1;
+pub(crate) const SLOT_SIGNALS: usize = 2;
+pub(crate) const SLOT_SCHED: usize = 3;
+pub(crate) const SLOT_REENTRY: usize = 4;
+pub(crate) const SLOT_BUDGET: usize = 5;
+pub(crate) const SLOT_CHILD_INDEX: usize = 6;
+pub(crate) const SLOT_FAST_POOL: usize = 7;
+
 /// Starts the script timeout budget if not already active; returns `true` if outermost.
 #[inline]
 pub(crate) fn begin_budget(lua: &Lua) -> bool {
     unsafe {
-        lua.with_app_data_mut::<Budget, _>(|b| {
+        lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
             let first = b.start.is_none();
             if first {
                 b.start = Some(Instant::now());
@@ -13556,10 +13796,31 @@ pub(crate) fn begin_budget(lua: &Lua) -> bool {
 #[inline]
 pub(crate) fn end_budget(lua: &Lua) {
     unsafe {
-        lua.with_app_data_mut::<Budget, _>(|b| {
+        lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
             b.start = None;
         });
     }
+}
+
+/// Starts the script timeout budget directly from a raw `lua_State`.
+#[inline]
+pub(crate) unsafe fn begin_budget_raw(l: *mut mlua::ffi::lua_State) -> bool {
+    Lua::rs_fast_app_mut::<SLOT_BUDGET, Budget, _>(l, |b| {
+        let first = b.start.is_none();
+        if first {
+            b.start = Some(Instant::now());
+        }
+        first
+    })
+    .unwrap_or(false)
+}
+
+/// Clears the script timeout budget directly from a raw `lua_State`.
+#[inline]
+pub(crate) unsafe fn end_budget_raw(l: *mut mlua::ffi::lua_State) {
+    Lua::rs_fast_app_mut::<SLOT_BUDGET, Budget, _>(l, |b| {
+        b.start = None;
+    });
 }
 
 /// Fast direct C `LSignal:Connect(fn)` / `LSignal:Once(fn)` path bypassing the Lua
@@ -13573,7 +13834,21 @@ pub(crate) unsafe fn connect_signal_fast(
     once: bool,
 ) -> bool {
     let name = uname.as_str();
-    if security::is_restricted_event(name) || is_remote_event_signal(name) {
+    // Fast-accept common unrestricted non-remote signals without touching security/remote tables.
+    if !matches!(
+        name,
+        "Event"
+            | "Heartbeat"
+            | "RenderStepped"
+            | "Stepped"
+            | "Changed"
+            | "ChildAdded"
+            | "ChildRemoved"
+            | "AncestryChanged"
+            | "DescendantAdded"
+            | "DescendantRemoving"
+    ) && (security::is_restricted_event(name) || is_remote_event_signal(name))
+    {
         return false;
     }
     let ident = unsafe { security::ident_of_state(l) };
@@ -13595,25 +13870,12 @@ pub(crate) unsafe fn connect_signal_fast(
     } else {
         unsafe { crate::globals_parity::current_thread_env_at(lua, l, 2) }
     };
-    let f: Function = unsafe {
-        match lua.exec_raw_lua(|raw| {
-            let prev = raw.state();
-            if prev == l {
-                raw.rs_stack_value(2)
-            } else {
-                mlua::ffi::lua_xpush(l, prev, 2);
-                let v = raw.rs_stack_value(-1);
-                mlua::ffi::lua_pop(prev, 1);
-                v
-            }
-        }) {
-            Ok(Value::Function(f)) => f,
-            _ => return false,
-        }
+    let Some(f) = (unsafe { Lua::rs_func_from_stack(l, 2) }) else {
+        return false;
     };
     let key = (r, uname);
     let id = unsafe {
-        lua.with_app_data_mut::<Signals, _>(|s| {
+        Lua::rs_fast_app_mut::<SLOT_SIGNALS, Signals, _>(l, |s| {
             s.next_id += 1;
             let id = s.next_id;
             let arc = s.conns.entry(key).or_default();
@@ -13629,7 +13891,7 @@ pub(crate) unsafe fn connect_signal_fast(
     };
     let Some(id) = id else { return false };
     unsafe {
-        lua.with_app_data_mut::<World, _>(|w| {
+        Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
             w.conn_seq = id;
             w.item_changed |= uname == rustudio_core::ukey!("ItemChanged");
             if once {
