@@ -1910,15 +1910,40 @@ local KEYPAD_STRINGS = {
     [261] = "5", [262] = "6", [263] = "7", [264] = "8", [265] = "9",
     [266] = ".", [267] = "/", [268] = "*", [269] = "-", [270] = "+", [272] = "=",
 }
-function M.GetStringForKeyCode(self, k)
+local KEY_ABBREV = {
+    Backspace = "Bksp", Tab = "Tab", Return = "Enter", Pause = "Pause",
+    Escape = "Esc", Space = "Space", Delete = "Del", Insert = "Ins",
+    Home = "Home", End = "End", PageUp = "PgUp", PageDown = "PgDn",
+    Up = "Up", Down = "Down", Left = "Left", Right = "Right",
+    CapsLock = "Caps", NumLock = "NumLock", ScrollLock = "ScrLk",
+    LeftShift = "LShift", RightShift = "RShift",
+    LeftControl = "LCtrl", RightControl = "RCtrl",
+    LeftAlt = "LAlt", RightAlt = "RAlt",
+    LeftMeta = "LMeta", RightMeta = "RMeta",
+    LeftSuper = "LSuper", RightSuper = "RSuper",
+    Print = "PrtSc",
+    F1 = "F1", F2 = "F2", F3 = "F3", F4 = "F4", F5 = "F5", F6 = "F6",
+    F7 = "F7", F8 = "F8", F9 = "F9", F10 = "F10", F11 = "F11", F12 = "F12",
+    F13 = "F13", F14 = "F14", F15 = "F15",
+    KeypadEnter = "NumEnter",
+}
+function M.GetStringForKeyCode(self, k, fmt)
     if typeof(k) ~= "EnumItem" or k.EnumType ~= Enum.KeyCode then return "" end
+    local abbrev = fmt ~= nil and typeof(fmt) == "EnumItem"
+        and fmt.EnumType == Enum.KeyCodeStringFormat
+        and fmt == Enum.KeyCodeStringFormat.Abbreviated
+    local name = k.Name
+    if abbrev and KEY_ABBREV[name] then
+        return KEY_ABBREV[name]
+    end
     local v = k.Value
     if v >= 32 and v <= 126 then
         local ch = string.char(v)
         if v >= 97 and v <= 122 then return string.upper(ch) end
         return ch
     end
-    return KEYPAD_STRINGS[v] or ""
+    if KEYPAD_STRINGS[v] then return KEYPAD_STRINGS[v] end
+    return ""
 end
 function M.GetImageForKeyCode() return "" end
 function M.GetDeviceRotation() return Vector3.zero, CFrame.new() end

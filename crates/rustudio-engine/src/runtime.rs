@@ -9550,20 +9550,22 @@ fn lock_bridge(lua: &Lua) -> mlua::Result<()> {
     crate::ltypes::lock_enums(lua)
 }
 
-/// Turns a Lua error into one Output line: `Script.Path:line: message`.
+/// Turns a Lua error into Output text, preserving multi-line script errors
+/// (e.g. Vide `root()` inner tracebacks) while stripping mlua's appended
+/// `\nstack traceback:` suffix.
 pub fn describe_error(e: &mlua::Error) -> String {
+    fn strip_tb(s: &str) -> String {
+        s.split("\nstack traceback:").next().unwrap_or("").trim_end().to_string()
+    }
     fn cause_msg(e: &mlua::Error) -> String {
         match e {
-            mlua::Error::RuntimeError(m) => m.lines().next().unwrap_or("").to_string(),
-            mlua::Error::SyntaxError { message, .. } => {
-                message.lines().next().unwrap_or("").to_string()
-            }
+            mlua::Error::RuntimeError(m) => strip_tb(m),
+            mlua::Error::SyntaxError { message, .. } => strip_tb(message),
             mlua::Error::CallbackError { cause, .. } => cause_msg(cause),
             mlua::Error::WithContext { cause, .. } => cause_msg(cause),
-            other => other.to_string().lines().next().unwrap_or("").to_string(),
+            other => strip_tb(&other.to_string()),
         }
     }
-    // Errors raised from Rust callbacks are engine errors: the message
     // alone, as Studio prints "Downloading asset failed for asset id …"
     // (round 26); where it happened is the stack after it (callback_origin).
     let m = cause_msg(e);
@@ -19829,5 +19831,82 @@ mod weld_offset_tests {
         assert_eq!(line(&w.output, "RBX"), "false true", "{:?}", w.output);
         assert_eq!(line(&w.output, "ORI"), "0, 90, 0", "{:?}", w.output);
         assert_eq!(line(&w.output, "ERRS"), "true true true true true true", "{:?}", w.output);
+    }
+}
+
+#[cfg(test)]
+mod error_and_keycode_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn describe_error_preserves_multiline_script_error_and_strips_mlua_traceback() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("MultiErr").with_property(
+                "Source",
+                r#"error("error while running root():\n\ninner detail\nline 2", 0)"#.to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.dispatch();
+        let w = rt.leave();
+        let errs: Vec<&str> = w
+            .output
+            .iter()
+            .filter(|(l, _)| *l == Level::Error)
+            .map(|(_, s)| s.as_str())
+            .collect();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("error while running root():"), "{errs:?}");
+        assert!(errs[0].contains("inner detail"), "inner error lines must not be truncated: {errs:?}");
+        assert!(errs[0].contains("line 2"), "{errs:?}");
+        assert!(!errs[0].contains("stack traceback:"), "mlua traceback suffix must stay stripped: {errs:?}");
+    }
+
+    #[test]
+    fn get_string_for_key_code_supports_format() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("KeyStr").with_property(
+                "Source",
+                r#"
+                local uis = game:GetService("UserInputService")
+                local abbr = Enum.KeyCodeStringFormat.Abbreviated
+                local def = Enum.KeyCodeStringFormat.Default
+                print("KEYS",
+                    uis:GetStringForKeyCode(Enum.KeyCode.Q, abbr),
+                    uis:GetStringForKeyCode(Enum.KeyCode.LeftControl, abbr),
+                    uis:GetStringForKeyCode(Enum.KeyCode.LeftControl, def) == "",
+                    uis:GetStringForKeyCode(Enum.KeyCode.Backspace, abbr),
+                    uis:GetStringForKeyCode(Enum.KeyCode.Escape, abbr),
+                    uis:GetStringForKeyCode(Enum.KeyCode.LeftShift, abbr),
+                    uis:GetStringForKeyCode(Enum.KeyCode.Unknown, abbr) == ""
+                )
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.dispatch();
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        let got = w
+            .output
+            .iter()
+            .find_map(|(_, s)| s.strip_prefix("KEYS "))
+            .and_then(|s| s.split("  —  ").next())
+            .unwrap_or("");
+        assert_eq!(got, "Q LCtrl true Bksp Esc LShift true", "{:?}", w.output);
     }
 }
