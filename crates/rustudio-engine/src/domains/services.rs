@@ -43,6 +43,8 @@ pub(crate) mod settings;
 pub(crate) mod utf8_norm;
 #[path = "services_starting.rs"]
 mod starting;
+#[path = "services_query.rs"]
+mod query;
 pub use starting::populate_starting_tree;
 
 /// The web answer Roblox's CoreScripts wait on first as they start (the
@@ -1049,7 +1051,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             };
             ok(Value::Table(list(lua, refs)?))
         }
-        ("Instance", "QueryDescendants") => lcall(lua, name, args.clone()),
+        ("Instance", "QueryDescendants") => ok(Value::Table(query::query_descendants(lua, this, args)?)),
         ("Instance", _) => lcall(lua, name, args.clone()),
         ("IntConstrainedValue" | "DoubleConstrainedValue", "GetPropertyChangedSignal") => {
             let p = arg_str(args, 1, "string")?;

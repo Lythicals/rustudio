@@ -1570,7 +1570,7 @@ fn sync_tag_cache<'a>(
     Ok(c)
 }
 
-pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
+pub(crate) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     ensure_tag_cache(lua);
     let mut w = world(lua)?;
     let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();

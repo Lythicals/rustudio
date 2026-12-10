@@ -1876,19 +1876,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_watch_changed",
         lua.create_function(move |lua, ()| {
             let _scope = rustudio_core::bench::scope("input_style_watch_changed");
-            let (any_changed, sheets_changed, dirty) = {
+            let (any_changed, sheets_changed, dirty, sel_rules_all, sel_rules_dirty) = {
                 let mut w = world(lua)?;
                 let d = w.dm();
                 let mut watch = reader.borrow_mut();
                 if watch.document != d.id {
-                    return Ok((true, true, Value::Boolean(true)));
+                    return Ok((true, true, Value::Boolean(true), true, Value::Nil));
                 }
                 let rustudio_core::doc::Marks::Some(marks) = d.take_style_marks() else {
                     rustudio_core::bench::add("input_style_journal_miss", 0.0, 1);
-                    return Ok((true, true, Value::Boolean(true)));
+                    return Ok((true, true, Value::Boolean(true), true, Value::Nil));
                 };
                 let mut any_changed = false;
                 let mut sheets_changed = false;
+                let mut sel_rules_all = false;
+                let mut sel_rules_dirty: Vec<Ref> = Vec::new();
                 let mut dirty: rustc_hash::FxHashMap<Ref, Vec<Ref>> = Default::default();
                 let mut joined: Vec<(Ref, Ref)> = Vec::new();
                 // The tree roots at or above an instance, worked out once per
@@ -1919,14 +1921,30 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 };
                 for &mark in &marks {
                     let (r, matching) = match mark {
-                        rustudio_core::doc::Mark::Tree(r) => (r, true),
+                        rustudio_core::doc::Mark::Tree(r) => {
+                            if !sel_rules_all
+                                && d.class_of(r).is_some_and(|c| {
+                                    matches!(c.as_str(), "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive")
+                                })
+                            {
+                                sel_rules_all = true;
+                            }
+                            (r, true)
+                        }
                         rustudio_core::doc::Mark::Prop(r, name) => {
+                            if !sel_rules_all
+                                && name.as_str() == "Selector"
+                                && d.class_of(r).as_deref() == Some("StyleRule")
+                            {
+                                sel_rules_dirty.push(r);
+                            }
                             (r, matches!(name.as_str(), "Name" | "Tags" | "Interactable"))
                         }
                     };
                     if watch.sheet_members.contains(&r) {
                         any_changed = true;
                         sheets_changed = true;
+                        sel_rules_all = true;
                         break;
                     }
                     let member = watch.tree_members.get(&r).copied();
@@ -1947,6 +1965,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         }
                         if sheets_changed {
                             any_changed = true;
+                            sel_rules_all = true;
                             break;
                         }
                     }
@@ -1996,13 +2015,32 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         stack.extend(inst.children().iter().map(|&c| (c, carry)));
                     }
                 }
-                (any_changed, sheets_changed, dirty)
+                (any_changed, sheets_changed, dirty, sel_rules_all, sel_rules_dirty)
             };
-            let t = lua.create_table_with_capacity(0, dirty.len())?;
-            for (root, tops) in dirty {
-                t.raw_set(inst_value(lua, root)?, lua.create_sequence_from(tops.into_iter().map(|r| inst_value(lua, r)).collect::<mlua::Result<Vec<_>>>()?)?)?;
-            }
-            Ok((any_changed, sheets_changed, Value::Table(t)))
+            let dirty_val = if dirty.is_empty() {
+                Value::Nil
+            } else {
+                let t = lua.create_table_with_capacity(0, dirty.len())?;
+                for (root, tops) in dirty {
+                    t.raw_set(
+                        inst_value(lua, root)?,
+                        lua.create_sequence_from(
+                            tops.into_iter().map(|r| inst_value(lua, r)).collect::<mlua::Result<Vec<_>>>()?,
+                        )?,
+                    )?;
+                }
+                Value::Table(t)
+            };
+            let sel_dirty_val = if sel_rules_all || sel_rules_dirty.is_empty() {
+                Value::Nil
+            } else {
+                let s = lua.create_table_with_capacity(sel_rules_dirty.len(), 0)?;
+                for (i, r) in sel_rules_dirty.into_iter().enumerate() {
+                    s.raw_set(i + 1, inst_value(lua, r)?)?;
+                }
+                Value::Table(s)
+            };
+            Ok((any_changed, sheets_changed, dirty_val, sel_rules_all, sel_dirty_val))
         })?,
     )?;
     g.set(

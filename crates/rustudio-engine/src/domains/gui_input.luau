@@ -81,6 +81,8 @@ local tracking = false
 local styles_dirty = true
 local sheets_dirty = true
 local links_dirty = true -- the StyleLinks or the trees they style changed: step_styles lists them again
+local sel_err_dirty = setmetatable({}, { __mode = "k" })
+local sel_err_all = false
 __rs_styles_dirty = function()
     styles_dirty = true
 end
@@ -99,6 +101,7 @@ local function track(i)
             styles_dirty = true
             links_dirty = true
             if class == "StyleRule" then
+                sel_err_dirty[i] = true
                 local p = i.Parent
                 if p and p:IsA("StyleBase") then fire(p, "StyleRulesChanged") end
             end
@@ -125,6 +128,7 @@ local function start_tracking()
                 styles_dirty = true
                 links_dirty = true
                 if cn == "StyleRule" then
+                    sel_err_dirty[i] = nil
                     local p = i.Parent
                     if p and p:IsA("StyleBase") then fire(p, "StyleRulesChanged") end
                 end
@@ -2748,37 +2752,85 @@ local function drop_link(c, cand, released)
     end
 end
 local query_active_prev = setmetatable({}, { __mode = "k" })
-function step_styles(style_rev, w, h, hover_sig)
-    -- Update SelectorError Changed signals for tracked StyleRules in the DataModel.
-    for r in tracked.StyleRule do
-        local err = G.style_selector_error(r)
-        local prev = rule_sel_err_cache[r]
-        if prev ~= nil and prev ~= err then
-            fire(r, "Changed", "SelectorError")
-            fire(r, "Changed:SelectorError")
-        end
-        rule_sel_err_cache[r] = err
+local empty_queries = {}
+local function check_one_sel_err(r)
+    local err = G.style_selector_error(r)
+    local prev = rule_sel_err_cache[r]
+    if prev ~= nil and prev ~= err then
+        fire(r, "Changed", "SelectorError")
+        fire(r, "Changed:SelectorError")
     end
-    -- Build active StyleQuery map (host GuiBase2d -> { [queryName] = true }) and fire IsActive Changed.
-    local active_queries = {}
-    for q in tracked.StyleQuery do
-        local act = get["StyleQuery.IsActive"](q)
-        local prev = query_active_prev[q]
-        if prev ~= nil and prev ~= act then
-            fire(q, "Changed", "IsActive")
-            fire(q, "Changed:IsActive")
-            styles_dirty = true
+    rule_sel_err_cache[r] = err
+end
+local function flush_sel_err()
+    if sel_err_all then
+        sel_err_all = false
+        table.clear(sel_err_dirty)
+        for r in tracked.StyleRule do
+            check_one_sel_err(r)
         end
-        query_active_prev[q] = act
-        if act then
-            local p = q.Parent
-            if p then
-                local m = active_queries[p]
-                if not m then m = {} active_queries[p] = m end
-                m[q.Name] = true
+    elseif next(sel_err_dirty) ~= nil then
+        for r in sel_err_dirty do
+            if tracked.StyleRule[r] then
+                check_one_sel_err(r)
+            end
+        end
+        table.clear(sel_err_dirty)
+    end
+end
+function step_styles(style_rev, w, h, hover_sig)
+    -- Build active StyleQuery map only when at least one StyleQuery exists.
+    local active_queries = empty_queries
+    if next(tracked.StyleQuery) ~= nil then
+        active_queries = {}
+        for q in tracked.StyleQuery do
+            local act = get["StyleQuery.IsActive"](q)
+            local prev = query_active_prev[q]
+            if prev ~= nil and prev ~= act then
+                fire(q, "Changed", "IsActive")
+                fire(q, "Changed:IsActive")
+                styles_dirty = true
+            end
+            query_active_prev[q] = act
+            if act then
+                local p = q.Parent
+                if p then
+                    local m = active_queries[p]
+                    if not m then m = {} active_queries[p] = m end
+                    m[q.Name] = true
+                end
             end
         end
     end
+    local need = styles_dirty
+        or w ~= last_style_w
+        or h ~= last_style_h
+        or (styles_need_hover and hover_sig ~= last_hover_sig)
+    -- Fast idle return before touching StyleRule errors, links, or the DOM journal.
+    if not need and style_rev == last_style_rev then
+        flush_sel_err()
+        return
+    end
+    -- Roots whose matches may have changed since the last restyle, each
+    -- with the instances under it that changed (`true`: all of them).
+    local dirty_roots, dirty_all = {}, false
+    local function note_dirty(changed, dr)
+        if changed then links_dirty = true end
+        if dr == true then dirty_all = true elseif dr then dirty_roots = dr end
+    end
+    local watch_changed = false
+    if style_rev ~= last_style_rev then
+        local changed, sc, dr, sr_all, sr_list = G.style_watch_changed()
+        watch_changed = changed
+        if sc then sheets_dirty = true end
+        if sr_all then
+            sel_err_all = true
+        elseif sr_list then
+            for _, r in sr_list do sel_err_dirty[r] = true end
+        end
+        note_dirty(changed, dr)
+    end
+    flush_sel_err()
     local links = tracked.StyleLink
     if next(links) == nil and next(styled) == nil then
         if next(watched_sheets) or next(match_cache) then
@@ -2794,6 +2846,12 @@ function step_styles(style_rev, w, h, hover_sig)
         active_links = nil
         styles_dirty = false
         sheets_dirty = false
+        last_style_rev = style_rev
+        return
+    end
+    if not need and not watch_changed then
+        last_style_rev = style_rev
+        G.style_props_discard()
         return
     end
     -- Scripts' writes to the properties the sheets set (an override, or a
@@ -2810,32 +2868,7 @@ function step_styles(style_rev, w, h, hover_sig)
         G.style_prop_names(list)
     end
     -- Clear journal (separate styled storage is unaffected by direct writes).
-    G.style_written()
-    local need = styles_dirty
-        or w ~= last_style_w
-        or h ~= last_style_h
-        or (styles_need_hover and hover_sig ~= last_hover_sig)
-    -- Roots whose matches may have changed since the last restyle, each
-    -- with the instances under it that changed (`true`: all of them).
-    local dirty_roots, dirty_all = {}, false
-    local function note_dirty(changed, dr)
-        if changed then links_dirty = true end
-        if dr == true then dirty_all = true elseif dr then dirty_roots = dr end
-    end
-    if not need then
-        if style_rev == last_style_rev then return end
-        local changed, sc, dr = G.style_watch_changed()
-        if sc then sheets_dirty = true end
-        if not changed then
-            last_style_rev = style_rev
-            return
-        end
-        note_dirty(changed, dr)
-    elseif style_rev ~= last_style_rev then
-        local changed, sc, dr = G.style_watch_changed()
-        if sc then sheets_dirty = true end
-        note_dirty(changed, dr)
-    end
+    G.style_props_discard()
     -- (style_watch_reset again: sheets' rules or every root may have changed)
     local rewatch = sheets_dirty or dirty_all
     if sheets_dirty then
