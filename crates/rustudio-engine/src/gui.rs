@@ -173,9 +173,11 @@ pub struct GuiShare {
     /// values from `inst[k]` while layout & painting read the styled values
     /// and concurrent documents (Edit / Server / Client) never clobber one another.
     pub styled_by_doc: rustc_hash::FxHashMap<u64, Arc<StyledPropMap>>,
-    /// Bumped whenever `styled_by_doc` changes so cached ScreenGuis re-walk.
+    /// Maps a presentation mirror document id (from `RenderSnapshot::apply`) to
+    /// the live source document id whose `styled_by_doc` entry it displays.
+    pub styled_doc_alias: rustc_hash::FxHashMap<u64, u64>,
+    /// Bumped whenever `styled_by_doc` or `styled_doc_alias` changes so cached ScreenGuis re-walk.
     pub styled_rev: u64,
-    /// A handle adornment is hovered or held (the scripts' hit test).
     pub adorn_hot: bool,
     /// ... and it is a Handles / ArcHandles: the press is processed
     /// (UserInputService gameProcessed, no PluginMouse Button1Down: Studio,
@@ -262,8 +264,9 @@ static HAS_STYLED: [std::sync::atomic::AtomicBool; 3] = [
 thread_local! {
     /// `(doc_id, styled_rev, snapshot)` for the document currently entered on this thread.
     static ACTIVE_STYLED: std::cell::RefCell<Option<(u64, u64, Arc<StyledPropMap>)>> = const { std::cell::RefCell::new(None) };
+    /// Fast-path cache for `alias_styled_doc` on the presentation thread: `(channel, mirror_id, source_id)`.
+    static LAST_STYLED_ALIAS: std::cell::Cell<(u8, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
-
 /// RAII guard installing the active `GuiShare::styled_by_doc` snapshot for
 /// `doc_id` on this thread (zero-lock when unstyled or already entered at the current rev).
 pub(crate) struct StyledGuard {
@@ -299,8 +302,9 @@ pub(crate) fn enter_styled(doc_id: u64) -> StyledGuard {
     }
     let snap = {
         let sh = share();
+        let eff_id = sh.styled_doc_alias.get(&doc_id).copied().unwrap_or(doc_id);
         sh.styled_by_doc
-            .get(&doc_id)
+            .get(&eff_id)
             .filter(|m| !m.is_empty())
             .map(|m| (sh.styled_rev, m.clone()))
     };
@@ -309,16 +313,45 @@ pub(crate) fn enter_styled(doc_id: u64) -> StyledGuard {
     StyledGuard { prev: Some(prev) }
 }
 
+/// Associates a presentation mirror document (`mirror_doc_id`) with the live
+/// source document (`source_doc_id`) so `enter_styled(mirror_doc_id)` reads the
+/// source document's StyleSheet overlay without copying it per snapshot.
+pub fn alias_styled_doc(mirror_doc_id: u64, source_doc_id: u64) {
+    use std::sync::atomic::Ordering;
+    if mirror_doc_id == source_doc_id {
+        return;
+    }
+    let ch = SHARE_CHANNEL.with(|c| c.get()).min(2);
+    if LAST_STYLED_ALIAS.with(|c| c.get()) == (ch, mirror_doc_id, source_doc_id) {
+        return;
+    }
+    let mut sh = share();
+    if sh.styled_doc_alias.get(&mirror_doc_id).copied() != Some(source_doc_id) {
+        sh.styled_doc_alias.insert(mirror_doc_id, source_doc_id);
+        if sh.styled_by_doc.contains_key(&source_doc_id) {
+            sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+            STYLED_REV[ch as usize].store(sh.styled_rev, Ordering::Release);
+        }
+    }
+    LAST_STYLED_ALIAS.with(|c| c.set((ch, mirror_doc_id, source_doc_id)));
+}
+
 /// Releases any retained StyleSheet overrides for a finished document so stopped
 /// Play sessions do not accumulate entries in `GuiShare::styled_by_doc`.
 pub fn clear_styled_doc(doc_id: u64) {
     use std::sync::atomic::Ordering;
     let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
-    if !HAS_STYLED[ch].load(Ordering::Acquire) {
-        return;
-    }
+    LAST_STYLED_ALIAS.with(|c| {
+        let (_, m, s) = c.get();
+        if m == doc_id || s == doc_id {
+            c.set((0, 0, 0));
+        }
+    });
     let mut sh = share();
-    if sh.styled_by_doc.remove(&doc_id).is_some() {
+    let removed_props = sh.styled_by_doc.remove(&doc_id).is_some();
+    let prev_aliases = sh.styled_doc_alias.len();
+    sh.styled_doc_alias.retain(|&m, &mut s| m != doc_id && s != doc_id);
+    if removed_props || sh.styled_doc_alias.len() != prev_aliases {
         sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
         let has = !sh.styled_by_doc.is_empty();
         let rev = sh.styled_rev;
@@ -332,7 +365,6 @@ pub fn clear_styled_doc(doc_id: u64) {
         });
     }
 }
-
 /// Applies a batch of styled-property sets and deletions for `doc_id` into
 /// `GuiShare` and bumps `styled_rev` so layout and painting re-walk.
 pub(crate) fn update_styled_props(

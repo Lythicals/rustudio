@@ -6300,8 +6300,10 @@ impl Game {
                         &cam,
                         Some((server_doc_id, &lookup as &dyn Fn(Ref) -> Option<Ref>)),
                     );
+                    let src_doc_id = snap.source_document_id();
                     let _ = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam);
                     let _ = win.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
+                    rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
                     win.mouse_behavior = mb;
                     win.mouse_icon = mi;
                     win.cursor_image = ci;
