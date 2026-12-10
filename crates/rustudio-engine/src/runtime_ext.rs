@@ -8009,7 +8009,13 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         return stored_or(lua, r, key, |_| Ok(Value::Nil));
     }
     if class == "Model" && key == "WorldPivot" {
-        let xf = model_pivot(&*world(lua)?, r);
+        let xf = {
+            let w = world(lua)?;
+            match w.d().dom.get_by_ref(r).and_then(|i| i.properties.get(&ustr("WorldPivotData"))) {
+                Some(Variant::OptionalCFrame(Some(cf))) => Xform::from_cframe(cf),
+                _ => model_pivot(&w, r),
+            }
+        };
         return Ok(Some(cframe_value(lua, xf)?));
     }
     if doc::is_a(class, "Attachment") && matches!(key, "Rotation" | "WorldRotation") {
@@ -8111,31 +8117,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         let pivot = opt_ud::<LCFrame>(value)
             .ok_or_else(|| rt_err("Unable to assign property WorldPivot. CFrame expected"))?
             .0;
-        let primary = match world(lua)?.d().prop(r, "PrimaryPart") {
-            Some(Variant::Ref(pp)) if pp.is_some() => Some(pp),
-            _ => None,
-        };
-        let primary_cf = primary.and_then(|pp| match world(lua).ok()?.d().prop(pp, "CFrame") {
-            Some(Variant::CFrame(cf)) => Some((pp, Xform::from_cframe(&cf))),
-            _ => None,
-        });
-        match primary_cf {
-            Some((pp, cf)) => {
-                let off = crate::ltypes::cf_mul(&crate::ltypes::cf_inv(&cf), &pivot);
-                super::newindex(
-                    lua,
-                    pp,
-                    "PivotOffset",
-                    LCFrame(off).into_lua(lua)?,
-                )?;
-            }
-            None => store_prop(
-                lua,
-                r,
-                "WorldPivotData",
-                Variant::OptionalCFrame(Some(pivot.to_cframe())),
-            )?,
-        }
+        store_prop(
+            lua,
+            r,
+            "WorldPivotData",
+            Variant::OptionalCFrame(Some(pivot.to_cframe())),
+        )?;
         // Studio's setter then signals WorldPivot itself changed.
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![Value::String(lua.create_string("WorldPivot")?)]);
@@ -12217,7 +12204,7 @@ mod tests {
             game.DescendantAdded:Connect(function() end)
             part.Transparency = 0.2
             local c = game.ItemChanged:Connect(function(i, p) if i == part then n += 1 end end)
-            att:GetPropertyChangedSignal("Position"):Connect(function() a += 1 end)
+            att:GetPropertyChangedSignal("CFrame"):Connect(function() a += 1 end)
             part.Transparency = 0.5
             att.Position = Vector3.new(1, 2, 3)
             task.wait()

@@ -2043,7 +2043,7 @@ fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>
     None
 }
 fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua::Result<String> {
-    if prop_hidden_from_scripts(class, p) {
+    if prop_hidden_from_scripts(class, p) && security::current(lua) < security::CORE && !security::internal(lua) {
         return Err(rt_err(format!("{p} is not a scriptable property.")));
     }
     if matches!(p, "name" | "parent" | "className") {
@@ -5407,7 +5407,9 @@ pub(crate) fn store_attachment_cframe(lua: &Lua, r: Ref, key: &str, new_local: X
     let mut w = world(lua)?;
     for (k, pname) in fan.iter().zip(names) {
         w.fire(r, "Changed", vec![pname]);
-        w.fire(r, &format!("Changed:{k}"), vec![]);
+        if *k == "CFrame" {
+            w.fire(r, "Changed:CFrame", vec![]);
+        }
     }
     Ok(())
 }
