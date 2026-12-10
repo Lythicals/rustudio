@@ -7413,6 +7413,7 @@ fn call_method_routed(
                             if let Some(inst) = w.dm().dom.get_by_ref_mut(old_ref) {
                                 inst.name = name;
                                 inst.properties = props;
+                                domains::anim::reset_cloned_humanoid(inst);
                                 w.dm().mark_tree(old_ref);
                                 w.structure_changed = true;
                                 Some(old_ref)
@@ -7430,6 +7431,7 @@ fn call_method_routed(
                 }
             };
             if let Some(r) = recycled {
+                domains::anim::forget_recycled(lua, r);
                 return one(inst_value(lua, r)?);
             }
             // clone_within leaves the copy unparented, like Instance:Clone().
@@ -7455,6 +7457,9 @@ fn call_method_routed(
                     if w.d().dom.get_by_ref(x).is_some() {
                         w.dm().dom.destroy(x);
                     }
+                }
+                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                    domains::anim::reset_cloned_humanoid(inst);
                 }
                 w.structure_changed = true;
             }
