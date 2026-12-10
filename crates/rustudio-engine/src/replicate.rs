@@ -305,6 +305,9 @@ pub struct RepMap {
     /// returning them to a replicated parent reuses the same client Instance.
     hidden: rustc_hash::FxHashMap<Ref, Ref>,
     hidden_client: rustc_hash::FxHashMap<Ref, Ref>,
+    /// Hidden server instances a copy being made found inside it, with the
+    /// client parent their own copy returns under (`arrive`).
+    returning: Vec<(Ref, Ref)>,
     streaming: Option<Streaming>,
     /// Server changes not yet applied to the client, oldest first.
     queue: VecDeque<Pending>,
@@ -533,6 +536,10 @@ impl RepMap {
     }
 
     fn link(&mut self, s: Ref, c: Ref) {
+        // One client copy per server instance: a hidden one is forgotten.
+        if let Some(h) = self.hidden.remove(&s) {
+            self.hidden_client.remove(&h);
+        }
         self.revision += 1;
         self.s2c.insert(s, c);
         self.c2s.insert(c, s);
@@ -822,6 +829,13 @@ fn copy_one(
     }
     let i = src.get_by_ref(r)?;
     if NEVER_REPLICATED.contains(&i.class.as_str()) || is_other_player_private(src, r, map.for_player) {
+        return None;
+    }
+    // Hidden from this client (put under a new parent while its model was
+    // hidden): its own copy comes back under this one's (`arrive`), so it
+    // keeps one client instance.
+    if map.hidden.contains_key(&r) {
+        map.returning.push((r, parent));
         return None;
     }
     let retained = map.streaming.as_mut().and_then(|s| {
@@ -1429,6 +1443,11 @@ fn arrive(
     if stitch_arrive(server, client, map, r, cp, seq) {
         return true;
     }
+    // A hidden instance arriving under a parent new to the client: its own
+    // copy comes back.
+    if map.hidden.contains_key(&r) && map.allowed(r) && restore_hidden(server, client, map, r, cp, seq, created) {
+        return true;
+    }
     // The client made its own PlayerGui as it joined (Roblox: the join's
     // Preloaded::loadFromBuffer runs Player::createPlayerGui on the local
     // player before ReplicatedFirst starts). The server's, when it arrives,
@@ -1511,6 +1530,12 @@ fn arrive(
         } else {
             let _sc = rustudio_core::bench::scope("rep_arr_parent");
             client.apply_parent_replicated(c, cp);
+        }
+    }
+    // Hidden instances the copy found inside it come back under it.
+    for (sr, at) in std::mem::take(&mut map.returning) {
+        if !restore_hidden(server, client, map, sr, at, seq, created) {
+            arrive(server, client, map, sr, at, true, seq, created);
         }
     }
     if big {
@@ -1830,12 +1855,6 @@ fn apply_op(
             if !seen_props.insert((r, RepKey::Tag(ustr(&tag)))) {
                 return;
             }
-            let Some(c) = map.s2c.get(&r).copied() else {
-                return;
-            };
-            if !replicated_for_opts(server, r, map.for_player, !map.joined) {
-                return;
-            }
             let Some(inst) = server.dom.get_by_ref(r) else {
                 return;
             };
@@ -1845,6 +1864,19 @@ fn apply_op(
                     .is_ok_and(|t| t.iter().any(|s| s == tag)),
                 _ => false,
             };
+            // Hidden from this client: its copy, out of the DataModel, takes
+            // the change now without a CollectionService signal, so it comes
+            // back with the server's tags (and keeps its own client tags).
+            if let Some(&h) = map.hidden.get(&r) {
+                client.apply_tag(h, &tag, has);
+                return;
+            }
+            let Some(c) = map.s2c.get(&r).copied() else {
+                return;
+            };
+            if !replicated_for_opts(server, r, map.for_player, !map.joined) {
+                return;
+            }
             crate::runtime::domains::services::perf::net(true, false, 6 + tag.len() as u64 + 1);
             client.apply_tag(c, &tag, has);
         }
@@ -1881,8 +1913,41 @@ fn apply_op(
             // A CollectionService removed handler that waits for a child of
             // a deleted model finds it (a game's vehicle handler waited
             // forever on `car:WaitForChild("Info")` for every car removed).
+            // A hidden instance (or one inside a hidden model): its copy
+            // leaves its hidden parent too, so a returning model doesn't
+            // bring it back, and its subtree is forgotten. A descendant the
+            // server moved out of it while hidden (still in the DataModel)
+            // keeps its pair, for its own return, and its copy leaves this
+            // one.
             if let Some(hc) = map.hidden.remove(&r) {
                 map.hidden_client.remove(&hc);
+                let subtree: Vec<(Ref, Ref)> = client
+                    .world_mut()
+                    .map(|mut w| {
+                        let t = w.dm().subtree(hc);
+                        let d = w.d();
+                        t.into_iter().map(|x| (x, d.dom.get_by_ref(x).map_or(Ref::none(), |i| i.parent()))).collect()
+                    })
+                    .unwrap_or_default();
+                client.apply_parent(hc, Ref::none());
+                let mut kept: rustc_hash::FxHashSet<Ref> = Default::default();
+                let mut leave: Vec<Ref> = Vec::new();
+                for (d, parent) in subtree {
+                    let Some(&s) = map.hidden_client.get(&d) else { continue };
+                    if !in_data_model(server, s) {
+                        map.hidden_client.remove(&d);
+                        map.hidden.remove(&s);
+                    } else {
+                        if !kept.contains(&parent) {
+                            leave.push(d);
+                        }
+                        kept.insert(d);
+                    }
+                }
+                for d in leave {
+                    client.apply_parent(d, Ref::none());
+                }
+                return;
             }
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
@@ -2002,6 +2067,11 @@ fn restore_hidden(
     while let Some(sr) = stack.pop() {
         if let Some(si) = server.dom.get_by_ref(sr) {
             for &child_s in si.children() {
+                // (streaming: a child not eligible now stays hidden, as a
+                // fresh arrival would skip it; its copy leaves below)
+                if !map.allowed(child_s) {
+                    continue;
+                }
                 if let Some(child_c) = map.hidden.remove(&child_s) {
                     map.hidden_client.remove(&child_c);
                     if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(child_c).is_some()) {
@@ -2012,6 +2082,31 @@ fn restore_hidden(
                 }
             }
         }
+    }
+    // The copy takes the server's shape: copies of children the server moved
+    // elsewhere while this was hidden leave it (still hidden, for their own
+    // return), and children moved within it follow. (A child destroyed
+    // while hidden already left with its Destroy.)
+    let mut stale: Vec<Ref> = Vec::new();
+    let mut moved: Vec<(Ref, Ref)> = Vec::new();
+    if let Some(w) = client.world_mut() {
+        let d = w.d();
+        for &(sr, cr) in &pairs {
+            let Some(ci) = d.dom.get_by_ref(cr) else { continue };
+            stale.extend(ci.children().iter().copied().filter(|ch| map.hidden_client.contains_key(ch)));
+            if sr != r {
+                let want = server.dom.get_by_ref(sr).and_then(|si| map.s2c.get(&si.parent()).copied());
+                if let Some(want) = want.filter(|&p| p != ci.parent()) {
+                    moved.push((cr, want));
+                }
+            }
+        }
+    }
+    for ch in stale {
+        client.apply_parent(ch, Ref::none());
+    }
+    for (cr, to) in moved {
+        client.apply_parent_replicated(cr, to);
     }
     let attrs_key = ustr("Attributes");
     let tags_key = ustr("Tags");
@@ -2077,10 +2172,24 @@ fn restore_hidden(
             .children()
             .iter()
             .copied()
-            .filter(|ch| !map.s2c.contains_key(ch) && replicated_for(server, *ch, map.for_player))
+            .filter(|ch| !map.s2c.contains_key(ch) && map.allowed(*ch) && replicated_for(server, *ch, map.for_player))
             .collect();
         for ch in new_children {
             arrive(server, client, map, ch, cr, true, seq, created);
+        }
+    }
+    true
+}
+
+/// Whether server instance `s` is still in the DataModel (a Destroy
+/// detaches each descendant: those are out).
+fn in_data_model(server: &Document, s: Ref) -> bool {
+    let root = server.dom.root_ref();
+    let mut at = s;
+    while at != root {
+        match server.dom.get_by_ref(at) {
+            Some(i) if i.parent().is_some() => at = i.parent(),
+            _ => return false,
         }
     }
     true
@@ -2452,6 +2561,47 @@ mod tests {
             assert(workspace.Ring32 == _G.original and workspace.Ring32.Ring32Gui)
             assert(workspace.PersistentDistant.PersistentRemote)
         "#).exec().unwrap();
+    }
+
+    /// Streaming: a non-atomic model that comes back from ServerStorage
+    /// brings back its near part as the same client instance, but not a
+    /// part moved out of range while it was hidden (as a fresh arrival
+    /// would leave it out), which comes back once it is in range again.
+    #[test]
+    fn streaming_a_returning_model_leaves_a_far_child_out() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load(r#"
+            workspace.Character.HumanoidRootPart.Position = Vector3.new(0, 55, 0)
+            local m = Instance.new("Model") m.Name = "Hid"
+            m.ModelStreamingMode = Enum.ModelStreamingMode.Nonatomic
+            for _, n in {"Near", "Far"} do
+                local p = Instance.new("Part") p.Name = n p.Anchored = true
+                p.Position = Vector3.new(16, 55, 0) p.Parent = m
+            end
+            m.Parent = workspace
+        "#).exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.05);
+        stream_at(&s, &c, &mut map, player, 0.25);
+        c.lua.load("_G.near, _G.far = workspace.Hid.Near, workspace.Hid.Far").exec().unwrap();
+        s.lua.load("workspace.Hid.Parent = game:GetService('ServerStorage')").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.5);
+        c.lua.load("assert(not workspace:FindFirstChild('Hid'))").exec().unwrap();
+        s.lua.load(r#"
+            local m = game:GetService("ServerStorage").Hid
+            m.Far.Position = Vector3.new(4096, 55, 0)
+            m.Parent = workspace
+        "#).exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.75);
+        let got: String = c.lua.load(r#"
+            local m = workspace:FindFirstChild("Hid")
+            if not m then return "no Hid" end
+            return tostring(m:FindFirstChild("Near") == _G.near) .. " " .. tostring(m:FindFirstChild("Far") ~= nil)
+        "#).eval().unwrap();
+        assert_eq!(got, "true false");
+        s.lua.load("workspace.Hid.Far.Position = Vector3.new(24, 55, 0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 1.0);
+        let back: bool = c.lua.load("return workspace.Hid:FindFirstChild('Far') == _G.far").eval().unwrap();
+        assert!(back, "Far, in range again, comes back as the client's own copy");
     }
 
     #[test]
@@ -3387,5 +3537,168 @@ mod tests {
         map.begin_frame(1.0 / 60.0);
         map.begin_frame(1.0 / 60.0);
         assert_eq!(map.gate_client_remotes(vec![]).len(), 1);
+    }
+
+    /// Server: workspace.M with parts P and Q (Q tagged "Old"), seen by the
+    /// client (which keeps its copy of P as `_G.P`), then moved to
+    /// ServerStorage, where the client can't see it.
+    fn hidden_model(s: &Runtime, c: &Runtime, map: &mut RepMap) {
+        s.lua.load(r#"
+            local m = Instance.new("Model") m.Name = "M"
+            Instance.new("Part", m).Name = "P"
+            local q = Instance.new("Part", m) q.Name = "Q" q:AddTag("Old")
+            m.Parent = workspace
+        "#).exec().unwrap();
+        sync(s, c, map, false);
+        c.lua.load("_G.P = workspace.M.P").exec().unwrap();
+        s.lua.load("workspace.M.Parent = game:GetService('ServerStorage')").exec().unwrap();
+        sync(s, c, map, false);
+        assert!(c.lua.load("return workspace:FindFirstChild('M') == nil").eval::<bool>().unwrap());
+    }
+
+    /// The client's workspace.M: its sorted children, then the tags of M and Q.
+    fn client_model(c: &Runtime) -> String {
+        c.lua.load(r#"
+            local m = workspace:FindFirstChild("M")
+            if not m then return "no M" end
+            local names = {}
+            for _, ch in m:GetChildren() do table.insert(names, ch.Name) end
+            table.sort(names)
+            local q = m:FindFirstChild("Q")
+            return table.concat(names, ",") .. " M:" .. table.concat(m:GetTags(), ",")
+                .. " Q:" .. (q and table.concat(q:GetTags(), ",") or "-")
+        "#).eval().unwrap()
+    }
+
+    fn unhide(s: &Runtime, c: &Runtime, map: &mut RepMap) {
+        s.lua.load("game:GetService('ServerStorage').M.Parent = workspace").exec().unwrap();
+        sync(s, c, map, false);
+    }
+
+    /// A child the server destroys while its model is out of the client's
+    /// view is gone from the client's copy when the model comes back: the
+    /// client mirrors the server's instance (as before #147, which sent the
+    /// returning model whole).
+    #[test]
+    fn a_returning_model_drops_a_child_destroyed_while_hidden() {
+        let (s, c, mut map) = pair();
+        hidden_model(&s, &c, &mut map);
+        s.lua.load("game:GetService('ServerStorage').M.P:Destroy()").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        unhide(&s, &c, &mut map);
+        assert_eq!(client_model(&c), "Q M: Q:Old");
+    }
+
+    /// A child the server moves out of a hidden model (to ServerStorage) is
+    /// no longer under the client's copy when the model comes back, and
+    /// arrives where the server puts it later.
+    #[test]
+    fn a_returning_model_drops_a_child_moved_away_while_hidden() {
+        let (s, c, mut map) = pair();
+        hidden_model(&s, &c, &mut map);
+        s.lua.load("local ss = game:GetService('ServerStorage') ss.M.P.Parent = ss").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        unhide(&s, &c, &mut map);
+        assert_eq!(client_model(&c), "Q M: Q:Old");
+        s.lua.load("game:GetService('ServerStorage').P.Parent = workspace").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let p: bool = c.lua.load("return workspace:FindFirstChild('P') ~= nil").eval().unwrap();
+        assert!(p, "P, put in Workspace, reaches the client");
+    }
+
+    /// Tags the server adds or removes while a model is hidden (on the model
+    /// and on a descendant) are on the client's copy when it comes back, and
+    /// CollectionService tells the client only of the tags it comes back
+    /// with. A tag the client put on its copy stays.
+    #[test]
+    fn a_returning_model_carries_tags_changed_while_hidden() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local m = Instance.new("Model") m.Name = "M"
+            Instance.new("Part", m).Name = "P"
+            local q = Instance.new("Part", m) q.Name = "Q" q:AddTag("Old")
+            m.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        c.lua.load(r#"
+            workspace.M:AddTag("Local")
+            local cs = game:GetService("CollectionService")
+            _G.log = {}
+            for _, t in {"Old", "Enemy", "Local"} do
+                cs:GetInstanceAddedSignal(t):Connect(function(i) table.insert(_G.log, "+" .. t .. " " .. i.Name) end)
+                cs:GetInstanceRemovedSignal(t):Connect(function(i) table.insert(_G.log, "-" .. t .. " " .. i.Name) end)
+            end
+        "#).exec().unwrap();
+        s.lua.load("workspace.M.Parent = game:GetService('ServerStorage')").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        c.lua.load("_G.log = {}").exec().unwrap();
+        s.lua.load(r#"
+            local m = game:GetService("ServerStorage").M
+            m:AddTag("Enemy")
+            m.Q:RemoveTag("Old")
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        unhide(&s, &c, &mut map);
+        let log: String = c.lua.load("table.sort(_G.log) return table.concat(_G.log, ',')").eval().unwrap();
+        assert_eq!(format!("{} | {log}", client_model(&c)), "P,Q M:Local,Enemy Q: | +Enemy M,+Local M");
+    }
+
+    /// A child put under a new folder while its model is hidden comes back
+    /// as the same client instance, inside the folder's copy, and its
+    /// Destroy later takes that copy out.
+    #[test]
+    fn a_child_moved_under_a_new_folder_while_hidden_returns_as_one_instance() {
+        let (s, c, mut map) = pair();
+        hidden_model(&s, &c, &mut map);
+        s.lua.load(r#"
+            local m = game:GetService("ServerStorage").M
+            local f = Instance.new("Folder") f.Name = "F" f.Parent = m
+            m.P.Parent = f
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        unhide(&s, &c, &mut map);
+        assert_eq!(client_model(&c), "F,Q M: Q:Old");
+        let same: bool = c.lua.load("return workspace.M.F:FindFirstChild('P') == _G.P").eval().unwrap();
+        assert!(same, "P returns as the client's own copy");
+        assert_eq!(map.hidden.len(), 0);
+        s.lua.load("workspace.M.F.P:Destroy()").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let left: String = c.lua.load(r#"
+            local names = {}
+            for _, ch in workspace.M.F:GetChildren() do table.insert(names, ch.Name) end
+            return table.concat(names, ",")
+        "#).eval().unwrap();
+        assert_eq!(left, "", "P's Destroy takes its copy out of F");
+    }
+
+    /// A child moved out of a hidden model keeps its client instance when
+    /// the model is destroyed, and comes back as it when it returns.
+    #[test]
+    fn a_child_moved_out_of_a_destroyed_hidden_model_keeps_its_instance() {
+        let (s, c, mut map) = pair();
+        hidden_model(&s, &c, &mut map);
+        s.lua.load(r#"
+            local ss = game:GetService("ServerStorage")
+            ss.M.P.Parent = ss
+            ss.M:Destroy()
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        s.lua.load("game:GetService('ServerStorage').P.Parent = workspace").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let same: bool = c.lua.load("return workspace:FindFirstChild('P') == _G.P").eval().unwrap();
+        assert!(same, "P returns as the client's own copy");
+        assert_eq!((map.hidden.len(), map.hidden_client.len()), (0, 0));
+    }
+
+    /// Destroying a hidden model forgets its whole subtree, not only the
+    /// model itself.
+    #[test]
+    fn destroying_a_hidden_model_forgets_its_descendants() {
+        let (s, c, mut map) = pair();
+        hidden_model(&s, &c, &mut map);
+        assert_eq!((map.hidden.len(), map.hidden_client.len()), (3, 3));
+        s.lua.load("game:GetService('ServerStorage').M:Destroy()").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!((map.hidden.len(), map.hidden_client.len()), (0, 0));
     }
 }
