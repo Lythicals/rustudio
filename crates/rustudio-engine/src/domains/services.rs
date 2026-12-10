@@ -852,6 +852,8 @@ struct State {
     play_session: bool,
     /// True once CollectionService:CreateCollection has created a CollectionHandle.
     has_collections: bool,
+    /// Optional LogService context tables keyed by `World.output` line index.
+    pending_log_ctx: HashMap<usize, mlua::RegistryKey>,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -938,12 +940,20 @@ fn enum_arg(args: &MultiValue, i: usize, enum_name: &str) -> mlua::Result<u32> {
         if e.enum_type == enum_name {
             return Ok(e.value);
         }
-        return Err(rt_err(format!("Unable to cast EnumItem to {enum_name}")));
+        return Err(rt_err(format!("Unable to cast {} to {enum_name}", e.enum_type)));
     }
     let valid = |n: u32| LEnumItem::from_value(enum_name, n).is_some();
-    match v {
-        Value::Integer(n) if n >= 0 && valid(n as u32) => Ok(n as u32),
-        Value::Number(n) if n >= 0.0 && n.fract() == 0.0 && valid(n as u32) => Ok(n as u32),
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        Value::Integer(n) if *n >= 0 && valid(*n as u32) => Ok(*n as u32),
+        Value::Number(n) if n.is_finite() => {
+            let t = n.trunc();
+            if t >= 0.0 && t <= u32::MAX as f64 && valid(t as u32) {
+                Ok(t as u32)
+            } else {
+                Err(rt_err(format!("Unable to cast double to {enum_name}")))
+            }
+        }
         Value::Integer(_) | Value::Number(_) => Err(rt_err(format!("Unable to cast double to {enum_name}"))),
         Value::String(st) => {
             let name = st.to_str()?.to_string();
@@ -951,9 +961,18 @@ fn enum_arg(args: &MultiValue, i: usize, enum_name: &str) -> mlua::Result<u32> {
                 .enums
                 .get(enum_name)
                 .and_then(|e| e.items.get(name.as_str()).copied())
-                .ok_or_else(|| rt_err(format!("Unable to cast string \"{name}\" to {enum_name}")))
+                .ok_or_else(|| rt_err(format!("Unable to cast string to {enum_name}")))
         }
-        _ => Err(rt_err(format!("Argument {i} missing or nil"))),
+        other => {
+            let ty = if opt_ud::<crate::ltypes::LEnum>(other).is_some()
+                || opt_ud::<crate::ltypes::LEnums>(other).is_some()
+            {
+                "null".to_string()
+            } else {
+                crate::runtime::ext::cast_type_name(other)
+            };
+            Err(rt_err(format!("Unable to cast {ty} to {enum_name}")))
+        }
     }
 }
 
@@ -1616,18 +1635,24 @@ fn encoding_call(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<Multi
             buf(encoding::base64_decode(&b).ok_or_else(|| rt_err("Base64Decode: input is not a base64 string"))?)
         }
         "ComputeStringHash" => {
+            let alg = enum_arg(args, 2, "HashAlgorithm")?;
             let data = match arg(args, 1) {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
                 Value::String(st) => st.as_bytes().to_vec(),
                 Value::Integer(n) => n.to_string().into_bytes(),
-                Value::Number(n) => lua.create_string(n.to_string())?.as_bytes().to_vec(),
-                _ => return Err(rt_err("Argument 1 missing or nil")),
+                Value::Number(n) => crate::runtime::ext::cast_number_text(n).into_bytes(),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to string",
+                        crate::runtime::ext::cast_type_name(&other)
+                    )));
+                }
             };
-            let alg = enum_arg(args, 2, "HashAlgorithm")?;
             ok(s(lua, encoding::hash(alg, &data).unwrap_or_default())?)
         }
         "ComputeBufferHash" => {
-            let data = buffer_arg(args, 1)?;
             let alg = enum_arg(args, 2, "HashAlgorithm")?;
+            let data = buffer_arg(args, 1)?;
             buf(encoding::hash(alg, &data).unwrap_or_default())
         }
         "CompressBuffer" => {
@@ -1734,13 +1759,32 @@ fn capture_output(lua: &Lua) -> mlua::Result<()> {
         }
     }
     if let Some(ls) = log_service {
-        for (msg, ty, _) in lines {
+        for (idx, (msg, ty, _)) in lines.into_iter().enumerate() {
+            let out_idx = seen + idx;
+            let ctx_val = state(lua)
+                .ok()
+                .and_then(|mut st| st.pending_log_ctx.remove(&out_idx))
+                .and_then(|k| {
+                    let v = lua.registry_value::<Value>(&k).ok();
+                    let _ = lua.remove_registry_value(k);
+                    v
+                });
+            let ctx_tbl = match ctx_val {
+                Some(Value::Table(t)) => t,
+                _ => lua.create_table()?,
+            };
             let args = vec![
                 Value::String(lua.create_string(&msg)?),
                 enum_val(lua, "MessageType", ty)?,
-                Value::Table(lua.create_table()?),
+                Value::Table(ctx_tbl),
             ];
             world(lua)?.fire(ls, "MessageOut", args);
+        }
+    } else if let Ok(mut st) = state(lua) {
+        for idx in 0..fresh.len() {
+            if let Some(k) = st.pending_log_ctx.remove(&(seen + idx)) {
+                let _ = lua.remove_registry_value(k);
+            }
         }
     }
     Ok(())
@@ -2495,7 +2539,24 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
         return ok(Value::Nil);
     }
     if c == "AuroraScript" {
+        if method == "FindService" {
+            return ok(Value::Nil);
+        }
         return Err(rt_err("This type can not be instantiated"));
+    }
+    // Reflection names removed by Studio 0.748 that older rbx_reflection_database snapshots still carry.
+    const REMOVED_REFLECTION_NAMES: &[&str] = &[
+        "BulkImportService", "ChatbotUIService", "ConversationalAIAcceptanceService",
+        "DataModelPatchService", "EmotesPages", "HandRigDescription", "LSPFileSyncService",
+        "PlayerDataRecord", "PlayerDataRecordConfig", "SnippetService", "StreamingService",
+        "GameSettingsAssetIDFace", "Pelvis", "LeftToesSize", "shap", "siz",
+        "Readable", "Writable", "PrimalPhysicsSolver", "LoadFailureBehavior", "Waveform",
+        "Language", "CatalogTimedOptionFilter", "PlayerDataErrorState", "HandRigDescriptionSide",
+        "MoverConstraintRootBehaviorMode", "PlayerDataLoadFailureBehavior",
+        "BlendNode", "FallbackToDefault", "FlushFailed", "TimedOptionOnly",
+    ];
+    if REMOVED_REFLECTION_NAMES.contains(&c) {
+        return Err(rt_err(format!("'{c}' is not a valid Service name")));
     }
     if is_hidden_service(side, c) {
         return ok(Value::Nil);
@@ -2528,7 +2589,15 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
                 return ok(inst_value(lua, r)?);
             }
         }
+        const EXTRA_KNOWN_REFLECTION_NAMES: &[&str] = &[
+            "number", "null", "table", "thread", "Map", "SharedString", "Ray", "Region3",
+            "NumberSequence", "ColorSequence", "PhysicalProperties", "DateTime", "RaycastParams",
+            "OverlapParams", "Path2DControlPoint", "SecurityCapabilities", "Signal", "Connection",
+            "token", "Rect2D", "InstanceRef", "script", "settings", "stats", "time", "type", "x",
+            "part", "folder", "roblox", "Vector3", "CFrame", "Color3", "UDim2", "BrickColor", "Object",
+        ];
         let known = matches!(c, "IntegrityService")
+            || EXTRA_KNOWN_REFLECTION_NAMES.contains(&c)
             || rustudio_core::doc::db().classes.contains_key(c)
             || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(c))
             || crate::runtime::is_known_reflection_name(c);
@@ -2549,12 +2618,19 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
         let r = ensure_dm_service(lua, dm, c)?;
         return ok(inst_value(lua, r)?);
     }
+    const EXTRA_KNOWN_REFLECTION_NAMES: &[&str] = &[
+        "number", "null", "table", "thread", "Map", "SharedString", "Ray", "Region3",
+        "NumberSequence", "ColorSequence", "PhysicalProperties", "DateTime", "RaycastParams",
+        "OverlapParams", "Path2DControlPoint", "SecurityCapabilities", "Signal", "Connection",
+        "token", "Rect2D", "InstanceRef", "script", "settings", "stats", "time", "type", "x",
+        "part", "folder", "roblox", "Vector3", "CFrame", "Color3", "UDim2", "BrickColor", "Object",
+    ];
     let api_class = rustudio_core::api::get().and_then(|a| a.classes.get(c));
     let extra_service = matches!(c, "IntegrityService");
     if !extra_service && !rustudio_core::doc::is_service(c) {
         let is_class = rustudio_core::doc::db().classes.contains_key(c) || api_class.is_some();
         if !is_class {
-            if crate::runtime::is_known_reflection_name(c) {
+            if EXTRA_KNOWN_REFLECTION_NAMES.contains(&c) || crate::runtime::is_known_reflection_name(c) {
                 return ok(Value::Nil);
             }
             return Err(rt_err(format!("'{c}' is not a valid Service name")));
@@ -3977,7 +4053,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     rs.set(
         "output",
-        lua.create_function(|lua, (level, text): (String, String)| {
+        lua.create_function(|lua, (level, text, ctx): (String, String, Option<Table>)| {
             use rustudio_core::log::Level;
             let mark = STACK_MARK;
             let (lv, t) = match level.as_str() {
@@ -3986,6 +4062,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 "info" => (Level::Info, format!("{mark}{text}")),
                 _ => (Level::Info, format!("{text}  —  ")),
             };
+            let idx = world(lua)?.output.len();
+            if let Some(tbl) = ctx {
+                if let Ok(key) = lua.create_registry_value(Value::Table(tbl)) {
+                    if let Ok(mut st) = state(lua) {
+                        st.pending_log_ctx.insert(idx, key);
+                    }
+                }
+            }
             emit(lua, lv, t)
         })?,
     )?;

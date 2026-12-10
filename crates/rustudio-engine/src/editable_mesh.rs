@@ -2313,8 +2313,14 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         // ---------------------------------------------------------- bones
         "AddBone" => {
             let t = match &a1 {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
                 Value::Table(t) => t.clone(),
-                _ => return Err(rt_err("Argument 1 missing or nil")),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to Dictionary",
+                        crate::runtime::ext::cast_type_name(other)
+                    )));
+                }
             };
             for pair in t.clone().pairs::<Value, Value>() {
                 let (k, _) = pair?;
@@ -2326,19 +2332,35 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     return Err(rt_err(format!("Unexpected entry in table: {k}")));
                 }
             }
-            let name = match t.get::<Value>("Name")? {
-                Value::String(s) => s.to_str()?.to_string(),
-                _ => return Err(rt_err("Missing bone Name value")),
+            let name_raw = match t.get::<Value>("Name")? {
+                Value::Nil => return Err(rt_err("Missing bone Name value")),
+                Value::String(s) => s.as_bytes().to_vec(),
+                _ => return Err(rt_err("Variant cast failed")),
             };
-            let cframe = cf(&t.get::<Value>("CFrame")?).ok_or_else(|| rt_err("Missing bone CFrame value"))?;
+            let name_bytes = name_raw.split(|&b| b == 0).next().unwrap_or(&[]);
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            let cframe = match t.get::<Value>("CFrame")? {
+                Value::Nil => return Err(rt_err("Missing bone CFrame value")),
+                v => cf(&v).ok_or_else(|| rt_err("Variant cast failed"))?,
+            };
             let virt = match t.get::<Value>("Virtual")? {
+                Value::Nil => return Err(rt_err("Missing bone Virtual value")),
                 Value::Boolean(b) => b,
-                _ => return Err(rt_err("Missing bone Virtual value")),
+                _ => return Err(rt_err("Variant cast failed")),
             };
             let parent = match t.get::<Value>("ParentId")? {
                 Value::Nil => 0,
                 v => m.check(idv(&v), K_BONE)?,
             };
+            if name.is_empty() {
+                return Err(rt_err("EditableMesh Error: Bone name missing"));
+            }
+            if name.len() > 100 {
+                return Err(rt_err("EditableMesh Error: Bone name too long"));
+            }
+            if m.bones.iter().any(|(_, b)| b.name == name) {
+                return Err(rt_err("EditableMesh Error: Bone name already exists in the mesh"));
+            }
             one(Value::Number(m.bones.add(Bone { name, cf: cframe, parent, virt }) as f64))
         }
         "RemoveBone" => {
@@ -2389,16 +2411,33 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "SetBoneIsVirtual" => {
             let b = m.check(id1, K_BONE)?;
-            let v = matches!(a2, Value::Boolean(true));
+            let v = !matches!(a2, Value::Nil | Value::Boolean(false));
             m.bones.get_mut(b).expect("checked").virt = v;
             none()
         }
         "SetBoneName" => {
             let b = m.check(id1, K_BONE)?;
-            let s = match &a2 {
-                Value::String(s) => s.to_str()?.to_string(),
-                _ => return Err(rt_err("Argument 2 missing or nil")),
+            let raw = match &a2 {
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                Value::String(s) => s.as_bytes().to_vec(),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to string",
+                        crate::runtime::ext::cast_type_name(other)
+                    )));
+                }
             };
+            let bytes = raw.split(|&c| c == 0).next().unwrap_or(&[]);
+            let s = String::from_utf8_lossy(bytes).into_owned();
+            if s.is_empty() {
+                return Err(rt_err("EditableMesh Error: Bone name missing"));
+            }
+            if s.len() > 100 {
+                return Err(rt_err("EditableMesh Error: Bone name too long"));
+            }
+            if m.bones.iter().any(|(id, bone)| id != b && bone.name == s) {
+                return Err(rt_err("EditableMesh Error: Bone name already exists in the mesh"));
+            }
             m.bones.get_mut(b).expect("checked").name = s;
             none()
         }
@@ -2410,7 +2449,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             let mut at = p;
             while at != 0 {
                 if at == b {
-                    return Err(rt_err("Setting this parent would create a cycle"));
+                    return Err(rt_err("EditableMesh Error: Invalid bone parent"));
                 }
                 at = m.bones.get(at).map(|x| x.parent).unwrap_or(0);
             }
@@ -2425,7 +2464,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             let v = m.check(id1, K_VERTEX)?;
             let t = lua.create_table()?;
             for (i, w) in m.verts.get(v).expect("checked").weights.iter().enumerate() {
-                t.raw_set(i + 1, *w as f64 / 255.0)?;
+                t.raw_set(i + 1, (*w as f32 / 255.0) as f64)?;
             }
             one(Value::Table(t))
         }
@@ -2462,25 +2501,57 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(Value::Table(t))
         }
         "GetFacsPose" => {
-            let a = enum_of(&a1).filter(|e| e.enum_type == "FacsActionUnit").ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let pose = m.facs.get(&a.value).cloned().unwrap_or_default();
+            let a = facs_arg(&a1)?;
+            let pose = m.facs.get(&a).cloned().unwrap_or_default();
             pose_out(lua, &pose)
         }
         "SetFacsPose" => {
-            let a = enum_of(&a1).filter(|e| e.enum_type == "FacsActionUnit").ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            if m.fixed {
+                return Err(rt_err("EditableMesh is fixed-size, adding or removing elements is not allowed in-experience"));
+            }
+            let a = facs_arg(&a1)?;
             let pose = pose_in(m, &a2, &a3)?;
-            m.facs.insert(a.value, pose);
+            if pose.is_empty() {
+                m.facs.remove(&a);
+            } else {
+                m.facs.insert(a, pose);
+            }
             none()
         }
         "SetFacsBonePose" => {
-            let a = enum_of(&a1).filter(|e| e.enum_type == "FacsActionUnit").ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            if m.fixed {
+                return Err(rt_err("EditableMesh is fixed-size, adding or removing elements is not allowed in-experience"));
+            }
+            let a = facs_arg(&a1)?;
             let b = m.check(idv(&a2), K_BONE)?;
             m.check_virtual(b)?;
-            let x = cf(&a3).ok_or_else(|| rt_err("Argument 3 missing or nil"))?;
-            let pose = m.facs.entry(a.value).or_default();
-            match pose.iter_mut().find(|(y, _)| *y == b) {
-                Some(p) => p.1 = x,
-                None => pose.push((b, x)),
+            let x = match &a3 {
+                Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
+                other => cf(other).ok_or_else(|| {
+                    rt_err(format!(
+                        "Unable to cast {} to CoordinateFrame",
+                        crate::runtime::ext::cast_type_name(other)
+                    ))
+                })?,
+            };
+            let pose = m.facs.entry(a).or_default();
+            let is_id = x.pos.length_squared() == 0.0
+                && (x.rot.x_axis - Vec3::X).length_squared() < 1e-12
+                && (x.rot.y_axis - Vec3::Y).length_squared() < 1e-12
+                && (x.rot.z_axis - Vec3::Z).length_squared() < 1e-12;
+            if is_id {
+                pose.retain(|(y, _)| *y != b);
+                if pose.is_empty() {
+                    m.facs.remove(&a);
+                }
+            } else {
+                match pose.iter_mut().find(|(y, _)| *y == b) {
+                    Some(p) => p.1 = x,
+                    None => {
+                        pose.push((b, x));
+                        pose.sort_by_key(|(id, _)| *id);
+                    }
+                }
             }
             none()
         }
@@ -2501,11 +2572,18 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             pose_out(lua, &pose)
         }
         "SetFacsCorrectivePose" => {
+            if m.fixed {
+                return Err(rt_err("EditableMesh is fixed-size, adding or removing elements is not allowed in-experience"));
+            }
             let acts = corrective_key(&a1)?;
             let pose = pose_in(m, &a2, &a3)?;
-            match m.correctives.iter_mut().find(|(k, _)| *k == acts) {
-                Some(c) => c.1 = pose,
-                None => m.correctives.push((acts, pose)),
+            if pose.is_empty() {
+                m.correctives.retain(|(k, _)| k != &acts);
+            } else {
+                match m.correctives.iter_mut().find(|(k, _)| *k == acts) {
+                    Some(c) => c.1 = pose,
+                    None => m.correctives.push((acts, pose)),
+                }
             }
             none()
         }
@@ -2514,39 +2592,116 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
     r.map(Some)
 }
 
+fn facs_arg(v: &Value) -> mlua::Result<u32> {
+    if let Some(e) = enum_of(v) {
+        if e.enum_type == "FacsActionUnit" {
+            return Ok(e.value);
+        }
+        return Err(rt_err(format!("Unable to cast {} to FacsActionUnit", e.enum_type)));
+    }
+    match v {
+        Value::Nil => Err(rt_err("Argument 1 missing or nil")),
+        Value::Integer(n) if *n >= 0 && LEnumItem::from_value("FacsActionUnit", *n as u32).is_some() => Ok(*n as u32),
+        Value::Number(n) if n.is_finite() => {
+            let t = n.trunc();
+            if t >= 0.0 && t <= u32::MAX as f64 && LEnumItem::from_value("FacsActionUnit", t as u32).is_some() {
+                Ok(t as u32)
+            } else {
+                Err(rt_err("Unable to cast double to FacsActionUnit"))
+            }
+        }
+        Value::Integer(_) | Value::Number(_) => Err(rt_err("Unable to cast double to FacsActionUnit")),
+        Value::String(s) => {
+            let name = s.to_str()?.to_string();
+            rustudio_core::doc::db()
+                .enums
+                .get("FacsActionUnit")
+                .and_then(|e| e.items.get(name.as_str()).copied())
+                .ok_or_else(|| rt_err("Unable to cast string to FacsActionUnit"))
+        }
+        other => Err(rt_err(format!(
+            "Unable to cast {} to FacsActionUnit",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
 fn corrective_key(v: &Value) -> mlua::Result<Vec<u32>> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err("Argument 1 missing or nil"));
+    }
     let mut acts: Vec<u32> = match v {
         Value::Table(t) => t
             .clone()
             .sequence_values::<Value>()
             .filter_map(Result::ok)
-            .filter_map(|v| enum_of(&v).filter(|e| e.enum_type == "FacsActionUnit").map(|e| e.value))
+            .filter_map(|v| facs_arg(&v).ok())
             .collect(),
         _ => Vec::new(),
     };
     if !(2..=3).contains(&acts.len()) {
         return Err(rt_err("Correctives must have 2 or 3 FACS controls"));
     }
+    let orig_len = acts.len();
     acts.sort_unstable();
     acts.dedup();
+    if acts.len() != orig_len {
+        return Err(rt_err("Unable to use actions together in a corrective"));
+    }
     Ok(acts)
 }
 
 fn pose_in(m: &Mesh, bones: &Value, cframes: &Value) -> mlua::Result<Vec<(u64, Xform)>> {
-    let bs = ids_of(bones);
-    let cs: Vec<Value> = match cframes {
-        Value::Table(t) => t.clone().sequence_values::<Value>().filter_map(Result::ok).collect(),
-        _ => Vec::new(),
+    let bt = match bones {
+        Value::Table(t) => t,
+        other => {
+            return Err(rt_err(format!(
+                "Unable to cast {} to Array",
+                crate::runtime::ext::cast_type_name(other)
+            )));
+        }
     };
+    let ct = match cframes {
+        Value::Table(t) => t,
+        other => {
+            return Err(rt_err(format!(
+                "Unable to cast {} to Array",
+                crate::runtime::ext::cast_type_name(other)
+            )));
+        }
+    };
+    let bs: Vec<Value> = bt.clone().sequence_values::<Value>().filter_map(Result::ok).collect();
+    let cs: Vec<Value> = ct.clone().sequence_values::<Value>().filter_map(Result::ok).collect();
     if bs.len() != cs.len() {
-        return Err(rt_err("Number of bone ids and CFrames must match"));
+        return Err(rt_err(format!(
+            "boneIds and cframes size mismatch ({} and {})",
+            bs.len(),
+            cs.len()
+        )));
     }
-    let mut out = Vec::new();
-    for (b, c) in bs.into_iter().zip(cs) {
-        let b = m.check(b, K_BONE)?;
+    let mut out: Vec<(u64, Xform)> = Vec::new();
+    for (bv, c) in bs.into_iter().zip(cs) {
+        let bid = match bv {
+            Value::Integer(n) => n as f64,
+            Value::Number(n) => n,
+            _ => return Err(rt_err("Variant cast failed")),
+        };
+        let b = m.check(bid, K_BONE)?;
         m.check_virtual(b)?;
-        out.push((b, cf(&c).ok_or_else(|| rt_err("CFrame expected"))?));
+        let x = cf(&c).ok_or_else(|| rt_err("Variant cast failed"))?;
+        let is_id = x.pos.length_squared() == 0.0
+            && (x.rot.x_axis - Vec3::X).length_squared() < 1e-12
+            && (x.rot.y_axis - Vec3::Y).length_squared() < 1e-12
+            && (x.rot.z_axis - Vec3::Z).length_squared() < 1e-12;
+        if is_id {
+            out.retain(|(id, _)| *id != b);
+        } else if let Some(entry) = out.iter_mut().find(|(id, _)| *id == b) {
+            entry.1 = x;
+        } else {
+            out.push((b, x));
+        }
     }
+    out.sort_by_key(|(id, _)| *id);
     Ok(out)
 }
 

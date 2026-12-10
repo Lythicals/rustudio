@@ -1254,6 +1254,7 @@ impl Game {
         self.with_side(Side::Client, |rt, _, _| {
             let m = rt.begin_tool_mouse();
             rt.fire(ct, "Equipped", vec![m]);
+            rt.dispatch();
         });
     }
 
@@ -1402,7 +1403,15 @@ impl Game {
                 }
             }
             let tool = match (side, tool) {
-                (Side::Client, Some(t)) => self.server_of(t),
+                (Side::Client, Some(t)) => {
+                    let st = self.server_of(t);
+                    // Client may only replicate equipping tools from its own Backpack or Workspace directly.
+                    let allowed = st.is_some_and(|st| {
+                        let p = self.doc.dom.get_by_ref(st).map(|i| i.parent());
+                        p == self.backpack() || p == self.doc.workspace()
+                    });
+                    if allowed { st } else { continue }
+                }
                 (_, t) => t,
             };
             match tool {
@@ -1745,11 +1754,24 @@ impl Game {
             return;
         }
         if held_server && !held_client {
+            let dropped_to_ws = s
+                .other_doc
+                .as_ref()
+                .and_then(|cd| {
+                    let ct = s.map.s2c.get(&e.tool).copied()?;
+                    let cws = cd.workspace()?;
+                    Some(cd.dom.get_by_ref(ct)?.parent() == cws)
+                })
+                .unwrap_or(false)
+                && !matches!(self.doc.prop(e.tool, "CanBeDropped"), Some(Variant::Bool(false)));
+            if dropped_to_ws {
+                self.drop_held_tool();
+                return;
+            }
             self.release_server_tool();
             self.end_client_tool_mouse();
             return;
         }
-        self.release_server_tool();
         let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
             return;
         };

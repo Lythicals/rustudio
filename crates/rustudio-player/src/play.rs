@@ -4197,7 +4197,20 @@ impl Game {
                                 RemoteKind::Invoke(id) => {
                                     rt.serve_invoke(remote, player, id, &msg.args, &c2s)
                                 }
-                                RemoteKind::ToolEvent(ev) => rt.fire(remote, ev, vec![]),
+                                RemoteKind::ToolEvent(ev) => {
+                                    // Only fire server Activated/Deactivated when the server actually has the tool in this player's character.
+                                    let in_char = rt.world_mut().is_some_and(|w| {
+                                        let d = w.d();
+                                        let ch = match d.prop(player, "Character") {
+                                            Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                                            _ => None,
+                                        };
+                                        ch.is_some() && d.dom.get_by_ref(remote).map(|i| i.parent()) == ch
+                                    });
+                                    if in_char {
+                                        rt.fire(remote, ev, vec![]);
+                                    }
+                                }
                                 RemoteKind::Reply(..) => {}
                             }
                         }
@@ -4697,7 +4710,21 @@ impl Game {
                 s.spawn_forcefields.push((ff, s.time + spawn_ff_duration as f64));
             }
         }
-
+        // Roblox creates `SpawnerService` (Archivable = false, locked Parent) under
+        // DataModel on the server's first LoadCharacter().
+        let root = self.doc.dom.root_ref();
+        let new_spawner = if self.doc.find_child(root, "SpawnerService").is_none() {
+            let sp = self.doc.dom.insert(
+                root,
+                InstanceBuilder::new("SpawnerService")
+                    .with_name("SpawnerService")
+                    .with_property("Archivable", Variant::Bool(false)),
+            );
+            self.record(RepOp::Parent(sp));
+            Some(sp)
+        } else {
+            None
+        };
         // Publish the rig and Character ref before spawn callbacks can add children
         // to the rig. Such children follow the rig into the client replica.
         self.record(RepOp::Parent(m));
@@ -4708,6 +4735,9 @@ impl Game {
             rt.fire(player, "CharacterAdded", vec![rt.inst(m)]);
             rt.notify_prop(player, "Character");
             rt.notify_parent(m, Ref::none(), ws, spawned);
+            if let Some(sp) = new_spawner {
+                rt.notify_parent(sp, Ref::none(), root, vec![sp]);
+            }
             rt.spawn_global("__rs_character_appearance_loaded", vec![rt.inst(player), rt.inst(m)]);
             rt.dispatch();
         });
@@ -7894,6 +7924,9 @@ impl Game {
         }
         self.replicate_owner_props();
         self.fire_server_gui_buttons(server_buttons);
+        // Deliver client -> server remotes before draining client equip/tool requests so
+        // RemoteEvent:FireServer sent prior to Humanoid:EquipTool arrives on the server first.
+        self.deliver_remotes();
         let req = rustudio_core::bench::scope("p6c_requests");
         self.game_requests(Side::Client);
         self.read_client_input_state();

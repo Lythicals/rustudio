@@ -809,6 +809,8 @@ local function subscription_id(id)
     if not prefix or #prefix>5 or #digits>19 or #id>25 then error('Invalid SubscriptionId',0)end
 end
 M.GetSubscriptionProductInfoAsync=function(self,id)
+    local ok,rs=pcall(function() return game:GetService('RunService') end)
+    if ok and rs and rs:IsServer() and not rs:IsClient() then error('Can only call GetSubscriptionProductInfoAsync from Script with RunContext = Client',0) end
     subscription_id(id)
     local v=fetch('GetSubscriptionProductInfoAsync',id).subscriptionProductInfo
     if not v then error('Product info not found for subscription: '..id,0) end

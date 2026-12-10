@@ -495,12 +495,31 @@ end
 ---------------------------------------------------------------- legacy Chat
 
 local chat_callbacks = {}
+local SERVER_CHAT_CALLBACKS = { OnServerReceivingMessage = true }
 M.RegisterChatCallback = function(self, kind, fn)
-	if typeof(kind) ~= "EnumItem" or not tostring(kind):find("^Enum%.ChatCallbackType%.") then
+	local kname
+	if typeof(kind) == "EnumItem" and tostring(kind):find("^Enum%.ChatCallbackType%.") then
+		kname = kind.Name
+	elseif type(kind) == "string" then
+		local ok, item = pcall(function() return Enum.ChatCallbackType[kind] end)
+		if ok and item then kname = item.Name end
+	elseif type(kind) == "number" then
+		for _, item in Enum.ChatCallbackType:GetEnumItems() do
+			if item.Value == kind then kname = item.Name; break end
+		end
+	end
+	if not kname then
 		fail("Unable to cast value to Enum.ChatCallbackType")
 	end
+	local is_srv_cb = SERVER_CHAT_CALLBACKS[kname] == true
+	local s = side()
+	if is_srv_cb and s == "Client" then
+		fail("Chat server callbacks can only be set from a server script.")
+	elseif not is_srv_cb and s == "Server" then
+		fail("Chat client callbacks can only be set from a local script.")
+	end
 	if fn ~= nil and type(fn) ~= "function" then fail("Unable to cast value to function") end
-	chat_callbacks[kind.Name] = fn
+	chat_callbacks[kname] = fn
 end
 M.InvokeChatCallback = function(self, kind, ...)
 	if typeof(kind) ~= "EnumItem" or not tostring(kind):find("^Enum%.ChatCallbackType%.") then
@@ -541,8 +560,36 @@ M.FilterStringForBroadcast = function(self, text, from)
 end
 -- A Studio Play test's player may chat (Roblox's own settings allow the
 -- signed-in account to chat in its own test session).
-local function can_chat(self, a) user_id_arg(a); task.wait(); return true end
-local function can_chat2(self, a, b) user_id_arg(a); user_id_arg(b, 2); task.wait(); return true end
+local function can_chat(self, a)
+	user_id_arg(a)
+	local s = side()
+	if s == "Client" then
+		local lp = svc.Players.LocalPlayer
+		if not lp or lp.UserId ~= a then
+			fail("Must only be called for the local user from local scripts")
+		end
+	elseif s == "Server" then
+		if not svc.Players:GetPlayerByUserId(a) then
+			fail("The user must be connected to the current server")
+		end
+	end
+	task.wait()
+	return true
+end
+local function can_chat2(self, a, b)
+	user_id_arg(a)
+	user_id_arg(b, 2)
+	local s = side()
+	if s == "Client" then
+		fail("Must only be called from server scripts")
+	elseif s == "Server" then
+		if not svc.Players:GetPlayerByUserId(a) or not svc.Players:GetPlayerByUserId(b) then
+			fail("Both users must be connected to the current server")
+		end
+	end
+	task.wait()
+	return true
+end
 M.CanUserChatAsync = can_chat
 M.CanUsersChatAsync = can_chat2
 
@@ -607,12 +654,14 @@ local function resolve_adornee(part)
 end
 
 M.SetBubbleChatSettings = function(self, settings)
+	if side() == "Server" then
+		fail("SetBubbleChatSettings can only be called from the client")
+	end
 	if type(settings) ~= "table" then
 		fail("Bad settings object passed to Chat:SetBubbleChatSettings:\ninside consolidated BubbleChat table expected, got " .. typeof(settings))
 	end
 	bubble_settings = settings
 	R.fire(self, "BubbleChatSettingsChanged", settings)
-	-- TextChatService's bubbles take the settings, as ExpChat maps them.
 	local cfg = svc.TextChatService:FindFirstChildOfClass("BubbleChatConfiguration")
 	if cfg then
 		for k, v in settings do
@@ -1198,6 +1247,16 @@ end
 M.CanUsersDirectChatAsync = function(self, requester, ids)
 	user_id_arg(requester)
 	if type(ids) ~= "table" then fail("Unable to cast value to std::vector<int64>") end
+	if #ids == 0 then fail("At least one user ID must be provided") end
+	if #ids > 10 then fail("The number of provided user IDs exceeds the maximum allowed") end
+	local s = side()
+	if s == "Client" then
+		fail("This method can only be called on the server")
+	elseif s == "Server" then
+		if not svc.Players:GetPlayerByUserId(requester) then
+			fail("Requester must be in the server")
+		end
+	end
 	task.wait()
 	local out = {}
 	for _, id in ids do

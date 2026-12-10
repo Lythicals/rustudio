@@ -11,16 +11,102 @@ local function fail(msg) error(msg, 0) end
 local function svc(name) return game:GetService(name) end
 
 ------------------------------------------------------------ LogService / Logger
--- "hello {name}" with context {name = "bob"} → "hello bob"; unknown keys stay.
+-- Roblox LogService template rendering: `{{` -> `{`, `}}` -> `}`, `{key}` -> context[key].
+-- Unclosed `{` or nested `{a{b}}` stays literal.
 local function render(template, context)
-	if type(context) ~= "table" then return template end
-	return (string.gsub(template, "{([^{}]*)}", function(key)
-		local v = context[key]
-		if v == nil then return nil end
-		return tostring(v)
-	end))
+	local has_ctx = type(context) == "table"
+	local out = {}
+	local i = 1
+	local len = #template
+	while i <= len do
+		local c = string.sub(template, i, i)
+		if c == "{" then
+			if string.sub(template, i + 1, i + 1) == "{" then
+				table.insert(out, "{")
+				i += 2
+			else
+				local j = i + 1
+				local nested = false
+				while j <= len do
+					local cj = string.sub(template, j, j)
+					if cj == "{" then
+						nested = true
+					elseif cj == "}" then
+						break
+					end
+					j += 1
+				end
+				if j <= len and not nested then
+					local key = string.sub(template, i + 1, j - 1)
+					local v = if has_ctx then context[key] else nil
+					if v ~= nil then
+						table.insert(out, tostring(v))
+					else
+						table.insert(out, string.sub(template, i, j))
+					end
+					i = j + 1
+				elseif j <= len and nested then
+					-- e.g. "{a{b}}": consume matching closing brace(s) literally
+					local close = j
+					if string.sub(template, close + 1, close + 1) == "}" then
+						close += 1
+					end
+					table.insert(out, string.sub(template, i, close))
+					i = close + 1
+				else
+					table.insert(out, string.sub(template, i, len))
+					break
+				end
+			end
+		elseif c == "}" then
+			if string.sub(template, i + 1, i + 1) == "}" then
+				table.insert(out, "}")
+				i += 2
+			else
+				table.insert(out, "}")
+				i += 1
+			end
+		else
+			local next_b = string.find(template, "[{}]", i)
+			if next_b then
+				table.insert(out, string.sub(template, i, next_b - 1))
+				i = next_b
+			else
+				table.insert(out, string.sub(template, i, len))
+				break
+			end
+		end
+	end
+	return table.concat(out)
 end
 
+local function sanitize_ctx(context)
+	if type(context) ~= "table" then return {} end
+	local out = {}
+	for k, v in context do
+		local sk = tostring(k)
+		local ty = typeof(v)
+		if ty == "Instance" then
+			if v.Parent then
+				out[sk] = v:GetFullName()
+			else
+				out[sk] = v.Name
+			end
+		elseif ty == "table" then
+			local mt = getmetatable(v)
+			if mt and type(mt.__tostring) == "function" then
+				out[sk] = {}
+			else
+				out[sk] = tostring(v)
+			end
+		elseif ty == "function" or ty == "thread" or ty == "userdata" then
+			out[sk] = tostring(v)
+		else
+			out[sk] = v
+		end
+	end
+	return out
+end
 local MESSAGE_TYPES = {
 	[0] = "MessageOutput", [1] = "MessageInfo", [2] = "MessageWarning", [3] = "MessageError",
 }
@@ -76,7 +162,7 @@ local logger_path = setmetatable({}, { __mode = "k" })
 
 local function emit(logger, mtype, message, context)
 	local text = render(message, context)
-	local ctx = if type(context) == "table" then context else {}
+	local ctx = sanitize_ctx(context)
 	-- A logger's MessageOut fires at once, on it and on every logger above it.
 	if logger then
 		local path = logger_path[logger]
@@ -86,7 +172,7 @@ local function emit(logger, mtype, message, context)
 			path = string.match(path, "^(.*)%.[^.]*$")
 		end
 	end
-	rs.output(LEVEL[mtype.Name], text)
+	rs.output(LEVEL[mtype.Name], text, ctx)
 	return text, ctx
 end
 
