@@ -171,20 +171,33 @@ pub const EVENTS: &[(&str, &str)] = &[
 // Roblox variants copy containers across the engine boundary, retaining instance
 // references. Shared child tables become separate containers; cycles reject.
 fn copy(lua: &Lua, value: Value, seen: &mut Vec<(Table, Table)>) -> mlua::Result<Value> {
-    let Value::Table(source) = value else {
-        return Ok(value);
-    };
-    if seen.iter().any(|(t, _)| t == &source) {
-        return Err(rt_err("tables cannot be cyclic"));
+    match value {
+        Value::Thread(_) | Value::Function(_) => Ok(Value::Nil),
+        Value::Table(source) => {
+            if seen.iter().any(|(t, _)| t == &source) {
+                return Err(rt_err("tables cannot be cyclic"));
+            }
+            let target = lua.create_table()?;
+            seen.push((source.clone(), target.clone()));
+            // Roblox variant table copy keeps array entries only when table has
+            // sequential 1..#t array keys (drops mixed dictionary keys).
+            let arr_len = source.raw_len();
+            if arr_len > 0 {
+                for i in 1..=arr_len {
+                    let v: Value = source.raw_get(i)?;
+                    target.raw_set(i, copy(lua, v, seen)?)?;
+                }
+            } else {
+                for pair in source.pairs::<Value, Value>() {
+                    let (key, val) = pair?;
+                    target.raw_set(key, copy(lua, val, seen)?)?;
+                }
+            }
+            seen.pop();
+            Ok(Value::Table(target))
+        }
+        other => Ok(other),
     }
-    let target = lua.create_table()?;
-    seen.push((source.clone(), target.clone()));
-    for pair in source.pairs::<Value, Value>() {
-        let (key, value) = pair?;
-        target.raw_set(key, copy(lua, value, seen)?)?;
-    }
-    seen.pop();
-    Ok(Value::Table(target))
 }
 fn state(lua: &Lua) -> mlua::Result<Table> {
     if let Ok(t) = lua.named_registry_value::<Table>("web_social.teleport") {
@@ -207,11 +220,18 @@ pub fn call(
         return None;
     }
     Some((|| {
+        if matches!(name, "SetTeleportSetting") {
+            let value = arg(args, 2);
+            if args.len() < 3 || value.is_nil() {
+                return Err(rt_err("Argument 2 missing or nil"));
+            }
+            let key = format!("setting:{}", arg_str(args, 1, "string")?);
+            state(lua)?.raw_set(key, copy(lua, value, &mut Vec::new())?)?;
+            return Ok(MultiValue::new());
+        }
         let key = match name {
             "GetTeleportData" | "SetTeleportData" => format!("data:{this:?}"),
-            "GetTeleportSetting" | "SetTeleportSetting" => {
-                format!("setting:{}", arg_str(args, 1, "string")?)
-            }
+            "GetTeleportSetting" => format!("setting:{}", arg_str(args, 1, "string")?),
             _ => String::new(),
         };
         let value = match name {
@@ -226,11 +246,10 @@ pub fn call(
             "GetTeleportData" | "GetTeleportSetting" => {
                 copy(lua, state(lua)?.raw_get::<Value>(key)?, &mut Vec::new())?
             }
-            "SetTeleportData" | "SetTeleportSetting" => {
-                let index = if name == "SetTeleportData" { 1 } else { 2 };
-                let value = arg(args, index);
+            "SetTeleportData" => {
+                let value = arg(args, 1);
                 if value.is_nil() {
-                    return Err(rt_err(format!("Argument {index} missing or nil")));
+                    return Err(rt_err("Argument 1 missing or nil"));
                 }
                 state(lua)?.raw_set(key, copy(lua, value, &mut Vec::new())?)?;
                 return Ok(MultiValue::new());

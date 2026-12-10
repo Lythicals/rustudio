@@ -327,6 +327,9 @@ const ANY_KEY: &[(&str, &str)] = &[
     ("services", "NetworkSettings"),
     ("services", "PhysicsSettings"),
     ("services", "RenderSettings"),
+    ("services", "GameSettings"),
+    ("services", "LuaSettings"),
+    ("services", "TaskScheduler"),
     // __rs_pc_get
     ("players_chat", "TextChatMessage"),
     ("players_chat", "Team"),
@@ -410,6 +413,9 @@ const NEWINDEX_ANY: &[(&str, &str)] = &[
     ("services", "NetworkSettings"),
     ("services", "PhysicsSettings"),
     ("services", "RenderSettings"),
+    ("services", "GameSettings"),
+    ("services", "LuaSettings"),
+    ("services", "TaskScheduler"),
     ("services", "Lighting"),
     // __rs_pc_set
     ("players_chat", "TextChatMessage"),

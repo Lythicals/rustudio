@@ -7144,6 +7144,7 @@ impl Game {
         }
         // StyleSheets once more after every script of this frame ran
         // (RenderStepped's last), before it is drawn: gui_input::restyle.
+        self.with_side(Side::Server, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));
         for idx in 0..client_count {
             self.swap_client(idx);
             self.with_side(Side::Client, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));
@@ -8870,7 +8871,7 @@ mod client_start_order_tests {
             local card = rule(".card", 0, sheet, { BackgroundTransparency = 0.5 })
             local card2 = rule(".card", 1, sheet, { BackgroundTransparency = 0.25 })
             rule("> TextLabel", 0, card, { TextTransparency = 0.5 })
-            rule(".dark TextLabel", 2, sheet, { TextTransparency = 0.75 })
+            rule(".dark >> TextLabel", 2, sheet, { TextTransparency = 0.75 })
             rule(".round::UICorner", 0, sheet, { CornerRadius = UDim.new(0, 8) })
             local g = Instance.new("ScreenGui") g.Parent = pg
             local link = Instance.new("StyleLink") link.StyleSheet = sheet link.Parent = g

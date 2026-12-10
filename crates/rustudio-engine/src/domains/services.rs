@@ -37,6 +37,10 @@ mod http;
 pub(crate) mod reflect;
 #[path = "services_stream.rs"]
 pub mod stream;
+#[path = "services_settings.rs"]
+pub(crate) mod settings;
+#[path = "services_utf8.rs"]
+pub(crate) mod utf8_norm;
 
 /// The web answer Roblox's CoreScripts wait on first as they start (the
 /// GUAC app policy), fetched on a thread of its own so a client about to
@@ -582,6 +586,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetOnboardingCompleted", "UserGameSettings"),
     ("GetFFlag", "GlobalSettings"),
     ("GetFVariable", "GlobalSettings"),
+    ("GetService", "GlobalSettings"),
+    ("FindService", "GlobalSettings"),
+    ("GetService", "UserSettings"),
+    ("FindService", "UserSettings"),
     ("ResolveModulePath", "ScriptService"),
     ("GetOrCreateUniqueIdRemoteCommand", "UniqueIdLookupService"),
     ("GetDataInRange", "MicroProfilerService"),
@@ -835,6 +843,8 @@ struct State {
     /// True when started via `Game::start_play` (`wrap_post_bind`), enabling
     /// full Roblox Play-session server service visibility rules.
     play_session: bool,
+    /// True once CollectionService:CreateCollection has created a CollectionHandle.
+    has_collections: bool,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -961,6 +971,11 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         .iter()
         .find(|(m, b)| *m == name && rustudio_core::doc::is_a(&class, b))
         .map(|(_, b)| *b)?;
+    if owner == "DataModel" && matches!(name, "GetService" | "FindService") {
+        if let Some(res) = settings::data_model_service_intercept(lua, name, this, args) {
+            return Some(res);
+        }
+    }
     if owner == "DataModel" && matches!(name, "GetService" | "FindService" | "FindFirstChildOfClass") {
         let play_srv = lua.app_data_ref::<State>().is_some_and(|st| st.play_session);
         let game_play = world(lua).is_ok_and(|w| w.mode != RunMode::Edit && (w.side == Side::Client || play_srv))
@@ -1180,17 +1195,12 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
 
         // ---------------------------------------------------- CollectionService
-        ("CollectionService", "CreateCollection") => Err(rt_err("Collections are not enabled")),
+        ("CollectionService", "CreateCollection") => lcall(lua, "CreateCollection", args.clone()),
         ("CollectionService", "GetCollection") => {
             arg_str(args, 1, "string")?;
             ok(Value::Table(lua.create_table()?))
         }
-        ("CollectionService", "GetCollections") => {
-            if opt_inst(&arg(args, 1)).is_none() {
-                return Err(rt_err("Argument 1 missing or nil"));
-            }
-            ok(Value::Table(lua.create_table()?))
-        }
+        ("CollectionService", "GetCollections") => lcall(lua, "GetCollections", args.clone()),
 
         // ---------------------------------------------------- TweenService
         ("TweenService", "SmoothDamp") => lcall(lua, "SmoothDamp", args.clone()),
@@ -1337,12 +1347,15 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("UserGameSettings", "InStudioMode") => ok(Value::Boolean(true)),
         ("UserGameSettings", _) => nothing(),
+        ("GlobalSettings" | "UserSettings", "GetService" | "FindService") => {
+            settings::root_service_call(lua, name, this, class, args)
+        }
         ("GlobalSettings", _) => {
             let f = arg_str(args, 1, "string")?;
-            if crate::runtime::security::current(lua) >= crate::runtime::security::CORE {
+            if matches!(crate::runtime::security::current(lua), crate::runtime::security::CORE | crate::runtime::security::BUILTIN_PLUGIN) {
                 return core_members::get_global_flag(lua, name, &f);
             }
-            Err(rt_err(format!("Flag {f} does not exist")))
+            Err(rt_err(format!("Flag {f} referenced from Lua isn't defined in C++ code")))
         }
 
         ("Object", "IsA") => {
@@ -1531,6 +1544,8 @@ pub fn on_enter(lua: &Lua) {
         st.seen = len;
         st.created_services.clear();
     }
+    super::world::on_enter(lua);
+    utf8_norm::ensure_installed(lua);
 }
 
 /// The runtime is about to hand its World back (and its output drained).
@@ -3003,7 +3018,24 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         // chosen theme (src/plugin_host/api_theme.rs).
         "Theme" if class == "Studio" => super::theme_get(lua)?,
         _ if crate::runtime::domains::settings_host::is_item_class(class) => {
+            if let Some(v) = settings::prop_get(lua, r, class, key)? {
+                if !matches!(
+                    (class, key),
+                    ("Studio", _)
+                ) {
+                    match crate::runtime::domains::settings_host::lua_get(lua, class, key)? {
+                        Some(hv) => return Ok(Some(hv)),
+                        None => return Ok(Some(v)),
+                    }
+                }
+            }
             match crate::runtime::domains::settings_host::lua_get(lua, class, key)? {
+                Some(v) => v,
+                None => return Ok(None),
+            }
+        }
+        _ if settings::is_settings_service_class(class) && class != "UserGameSettings" => {
+            match settings::prop_get(lua, r, class, key)? {
                 Some(v) => v,
                 None => return Ok(None),
             }
@@ -3471,6 +3503,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         // The Studio Settings store (see prop_get): Changed fires as for any
         // property; the identity check already ran.
         _ if crate::runtime::domains::settings_host::is_item_class(class) => {
+            if settings::prop_set(lua, r, class, key, value)? {
+                return Ok(true);
+            }
             match crate::runtime::domains::settings_host::lua_set(class, key, value)? {
                 Some(changed) => {
                     if changed {
@@ -3487,6 +3522,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 }
                 None => Ok(false),
             }
+        }
+        _ if settings::is_settings_service_class(class) && class != "UserGameSettings" => {
+            settings::prop_set(lua, r, class, key, value)
         }
         // Kept in library.luau's table (see prop_get); the normal write
         // follows (type check, Changed).
@@ -3597,6 +3635,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     matches!((class, key), ("CustomEventReceiver", "Source")) || class == "UserGameSettings"
         || crate::runtime::domains::settings_host::is_item_class(class)
+        || settings::is_settings_service_class(class)
         || key == "Sandboxed"
 }
 
@@ -3697,6 +3736,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             state(lua)?.sim_hooked = true;
             Ok(())
+        })?,
+    )?;
+    rs.set(
+        "mark_collections",
+        lua.create_function(|lua, on: bool| {
+            state(lua)?.has_collections = on;
+            Ok(())
+        })?,
+    )?;
+    rs.set(
+        "is_destroyed",
+        lua.create_function(|lua, v: Value| {
+            let Some(r) = opt_inst(&v) else { return Ok(true) };
+            let w = world(lua)?;
+            Ok(w.destroyed.contains(&r) || w.d().dom.get_by_ref(r).is_none())
         })?,
     )?;
     // Enum.StepFrequency value → simulation frames between calls
@@ -4206,6 +4260,10 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     tag_and_service_events(lua)?;
     flush_item_changed(lua)?;
     pump_streams(lua)?;
+    if state(lua).is_ok_and(|st| st.has_collections) {
+        let f = impl_fn(lua, "collections_step")?;
+        let _ = f.call::<()>(());
+    }
     Ok(())
 }
 

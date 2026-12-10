@@ -55,13 +55,14 @@ use dsp::Buf;
 // ------------------------------------------------------------------ tables
 
 /// Classes with pins.
-pub const WIRABLE: [&str; 27] = [
+pub const WIRABLE: [&str; 29] = [
     "AudioPlayer", "AudioEmitter", "AudioListener", "AudioAnalyzer", "AudioRecorder",
     "AudioFader", "AudioDeviceInput", "AudioDeviceOutput", "AudioChannelMixer",
     "AudioChannelSplitter", "AudioChorus", "AudioCompressor", "AudioDistortion", "AudioEcho",
     "AudioEqualizer", "AudioFilter", "AudioFlanger", "AudioGate", "AudioLimiter",
     "AudioPitchShifter", "AudioReverb", "AudioTremolo", "AudioWindSynthesizer",
     "AudioSpeechToText", "AudioTextToSpeech", "VideoPlayer", "VideoDisplay",
+    "AudioStreamReader", "AudioStreamWriter",
 ];
 
 const MIXER_IN: [&str; 13] = [
@@ -80,9 +81,9 @@ pub fn pins(class: &str) -> (&'static [&'static str], &'static [&'static str]) {
     const NONE: &[&str] = &[];
     match class {
         "AudioPlayer" | "AudioListener" | "AudioDeviceInput" | "AudioWindSynthesizer"
-        | "AudioTextToSpeech" | "VideoPlayer" => (NONE, OUT),
+        | "AudioTextToSpeech" | "VideoPlayer" | "AudioStreamReader" => (NONE, OUT),
         "AudioEmitter" | "AudioAnalyzer" | "AudioRecorder" | "AudioDeviceOutput"
-        | "AudioSpeechToText" | "VideoDisplay" => (IN, NONE),
+        | "AudioSpeechToText" | "VideoDisplay" | "AudioStreamWriter" => (IN, NONE),
         "AudioChannelMixer" => (&MIXER_IN, OUT),
         "AudioChannelSplitter" => (IN, &SPLITTER_OUT),
         "AudioCompressor" => (&["Input", "Sidechain"], OUT),
@@ -946,7 +947,7 @@ const fn per_wirable<const N: usize>(names: &[&'static str]) -> [(&'static str, 
     out
 }
 
-const WIRE_FNS: [(&str, &str); 81] = per_wirable(&["GetConnectedWires", "GetInputPins", "GetOutputPins"]);
+const WIRE_FNS: [(&str, &str); 87] = per_wirable(&["GetConnectedWires", "GetInputPins", "GetOutputPins"]);
 
 const OWN_FNS: &[(&str, &str)] = &[
     ("Play", "AudioPlayer"),
@@ -977,7 +978,7 @@ const N_METHODS: usize = WIRE_FNS.len() + OWN_FNS.len() + misc::METHODS.len();
 const METHODS_ARR: [(&str, &str); N_METHODS] = concat(&[&WIRE_FNS, OWN_FNS, misc::METHODS]);
 pub const METHODS: &[(&str, &str)] = &METHODS_ARR;
 
-const WIRING_EVENTS: [(&str, &str); 27] = per_wirable(&["WiringChanged"]);
+const WIRING_EVENTS: [(&str, &str); 29] = per_wirable(&["WiringChanged"]);
 const PLAYER_EVENTS: &[(&str, &str)] = &[("Ended", "AudioPlayer"), ("Looped", "AudioPlayer")];
 const N_EVENTS: usize = WIRING_EVENTS.len() + PLAYER_EVENTS.len() + misc::EVENTS.len();
 const EVENTS_ARR: [(&str, &str); N_EVENTS] = concat(&[&WIRING_EVENTS, PLAYER_EVENTS, misc::EVENTS]);

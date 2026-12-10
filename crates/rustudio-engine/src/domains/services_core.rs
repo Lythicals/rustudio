@@ -536,6 +536,10 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
     }
     match name {
         "GetTextSize" => {
+            if world(lua).is_ok_and(|w| w.side == Side::Server) {
+                let v2_new: Function = lua.globals().get::<Table>("Vector2")?.get("new")?;
+                return Ok(MultiValue::from_iter([v2_new.call::<Value>((0.0, 0.0))?]));
+            }
             let text = match arg(args, 1) {
                 Value::String(s) => s.to_str()?.to_string(),
                 _ => return Err(rt_err("GetTextSize: Argument 1 missing or nil")),
@@ -562,6 +566,9 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             Ok(MultiValue::from_iter([v2_new.call::<Value>((w as f64, h as f64))?]))
         }
         "GetTextBoundsAsync" => {
+            if world(lua).is_ok_and(|w| w.side == Side::Server) {
+                return Err(rt_err("Typesetting is not enabled in this DataModel"));
+            }
             let p = opt_inst(&arg(args, 1))
                 .ok_or_else(|| rt_err("GetTextBoundsAsync: GetTextBoundsParams expected"))?;
             let (text, size, fk, width, rich) = {
@@ -611,7 +618,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         }
         "GetTextSizeOffsetAsync" => Ok(MultiValue::from_iter([Value::Number(0.0)])),
         "OpenScreenshotsFolder" => Ok(MultiValue::new()),
-        "GetMaxQualityLevel" => Ok(MultiValue::from_iter([Value::Integer(21)])),
+        "GetMaxQualityLevel" => Ok(MultiValue::from_iter([Value::Integer(22)])),
         "AddCoreScriptLocal" => {
             let script = name_arg(args, name)?;
             let parent = opt_inst(&arg(args, 2)).unwrap_or(Ref::none());

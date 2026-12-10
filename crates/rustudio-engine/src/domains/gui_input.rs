@@ -1242,10 +1242,67 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "style_match_update",
         lua.create_function(
-            |lua, (state, root, rules, focused, tops): (mlua::AnyUserData, Value, Table, Vec<Value>, Value)| {
-                style_match::match_update(lua, state, root, rules, focused, tops)
+            |lua, (state, root, rules, focused, tops, queries): (mlua::AnyUserData, Value, Table, Vec<Value>, Value, Value)| {
+                style_match::match_update(lua, state, root, rules, focused, tops, queries)
             },
         )?,
+    )?;
+    g.set(
+        "style_selector_error",
+        lua.create_function(|lua, rule: Value| {
+            let Some(r) = opt_inst(&rule) else { return Ok(String::new()) };
+            let w = world(lua)?;
+            Ok(style_match::selector::rule_selector_error(w.d(), r))
+        })?,
+    )?;
+    g.set(
+        "style_selector_anchored",
+        lua.create_function(|_, s: String| Ok(style_match::is_anchored(&s)))?,
+    )?;
+    g.set(
+        "style_pseudo_target",
+        lua.create_function(|lua, (inst, active, text): (Value, bool, String)| {
+            let Some(r) = opt_inst(&inst) else {
+                return Ok((Value::Nil, Value::Nil, Value::Nil, Value::String(lua.create_string("Argument 1 missing or nil")?)));
+            };
+            let (class, capable) = {
+                let w = world(lua)?;
+                let c = w.d().class_of(r).map(|u| u.to_string()).unwrap_or_default();
+                let cap = rustudio_core::doc::is_a(&c, "GuiBase2d");
+                (c, cap)
+            };
+            match style_match::selector::pseudo_target(&class, capable, active, &text) {
+                Ok(style_match::selector::PseudoTarget::Own) => {
+                    Ok((Value::String(lua.create_string("own")?), Value::Nil, Value::Nil, Value::Nil))
+                }
+                Ok(style_match::selector::PseudoTarget::Pseudo(cls, name)) => {
+                    let nv = match name {
+                        Some(n) => Value::String(lua.create_string(n.as_str())?),
+                        None => Value::Nil,
+                    };
+                    Ok((
+                        Value::String(lua.create_string("pseudo")?),
+                        Value::String(lua.create_string(cls.as_str())?),
+                        nv,
+                        Value::Nil,
+                    ))
+                }
+                Err(msg) => Ok((Value::Nil, Value::Nil, Value::Nil, Value::String(lua.create_string(msg)?))),
+            }
+        })?,
+    )?;
+    g.set(
+        "style_member_kind",
+        lua.create_function(|_, (class, prop): (String, String)| {
+            let is_prop = rustudio_core::api::get()
+                .and_then(|a| a.lookup(&class, &prop))
+                .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
+                || rustudio_core::doc::db()
+                    .classes
+                    .get(class.as_str())
+                    .is_some_and(|c| c.properties.contains_key(prop.as_str()));
+            Ok(is_prop)
+        })?,
     )?;
     // The StyleLinks that apply this restyle, as `{ link, sheet, root, covered }`:
     // a link with a StyleSheet, a Parent and in the DataModel. `covered` when
@@ -2192,9 +2249,6 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
 /// class defaults (a light grey flash on a dark menu). Incremental: costs
 /// next to nothing when nothing styled changed.
 pub fn restyle(lua: &Lua) {
-    if !world(lua).is_ok_and(|w| w.side == Side::Client) {
-        return;
-    }
     let Ok(m) = module(lua) else { return };
     let Ok(f) = m.get::<Function>("restyle") else { return };
     if let Err(e) = f.call::<()>(()) {

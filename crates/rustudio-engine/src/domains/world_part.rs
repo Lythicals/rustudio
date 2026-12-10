@@ -2065,6 +2065,28 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         _ if doc::is_a(class, "PVInstance") && matches!(key, "Origin" | "Pivot Offset") => {
             Err(not_member(lua, r, class, key)?)
         }
+        ("TrussPart", "Size") => {
+            // Adapted from roblox-engine-emulator (lua/instance.rs truss_size):
+            // a TrussPart keeps 2 studs on two axes and up to 512 on one axis.
+            if let Some(v) = ud::<LVector3>(value) {
+                let raw = [v.0.x, v.0.y, v.0.z];
+                if raw.iter().all(|c| c.is_finite()) {
+                    let mut kept = [2.0f32; 3];
+                    let other = (0..3).filter(|&a| raw[a] != 2.0).count();
+                    if other == 1 {
+                        let a = (0..3).find(|&a| raw[a] != 2.0).unwrap_or(0);
+                        kept[a] = raw[a].clamp(0.001, 512.0);
+                    } else if other > 1 {
+                        let a = (0..3).fold(0, |best, i| if raw[i] > raw[best] { i } else { best });
+                        kept[a] = raw[a].clamp(2.0, 512.0);
+                    }
+                    let v3 = Variant::Vector3(rbx_dom_weak::types::Vector3::new(kept[0], kept[1], kept[2]));
+                    store_prop(lua, r, "Size", v3)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         // The simulation takes the new spin; the property is stored as
         // well (falls through: an anchored part's spin moves what touches it).
         _ if doc::is_a(class, "BasePart") && matches!(key, "AssemblyAngularVelocity" | "RotVelocity") => {
