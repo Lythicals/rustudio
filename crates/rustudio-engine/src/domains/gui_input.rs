@@ -971,7 +971,36 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "gamepads",
-        lua.create_function(|lua, ()| Ok(world(lua).map(|w| w.input.gamepads).unwrap_or(0)))?,
+        lua.create_function(|lua, ()| Ok(world(lua).map(|w| w.input.gamepad_mask()).unwrap_or(0)))?,
+    )?;
+    // The device in gamepad slot i (1–8), or nil: { keys = {name…},
+    // held = {name = true}, axes = {name = {x, y}} }.
+    g.set(
+        "gamepad",
+        lua.create_function(|lua, i: i64| {
+            let Some(pad) = world(lua)?.input.gamepads.get((i - 1) as usize).cloned().flatten() else {
+                return Ok(Value::Nil);
+            };
+            let t = lua.create_table()?;
+            t.set("keys", lua.create_sequence_from(pad.keys.iter().copied())?)?;
+            t.set("held", lua.create_table_from(pad.held.iter().map(|k| (*k, true)))?)?;
+            let axes = lua.create_table()?;
+            for (k, [x, y]) in &pad.axes {
+                axes.set(*k, lua.create_sequence_from([*x, *y])?)?;
+            }
+            t.set("axes", axes)?;
+            Ok(Value::Table(t))
+        })?,
+    )?;
+    // An input event for gamepad slot i moves that slot's device with it.
+    g.set(
+        "gamepad_event",
+        lua.create_function(|lua, (i, key, state, x, y): (i64, String, String, f32, f32)| {
+            if let Some(Some(pad)) = world(lua)?.input.gamepads.get_mut((i - 1) as usize) {
+                pad.apply(&key, &state, [x, y]);
+            }
+            Ok(())
+        })?,
     )?;
     // The simulated device (Device Simulator): portrait, the whole screen's
     // size, the safe-area insets (left, top, right, bottom), ten-foot and
@@ -2258,5 +2287,81 @@ mod prompt_ui_tests {
 
         let missing = apply_prompt_ui_shims("local CoreGui = game:GetService(\"CoreGui\")\n");
         assert_eq!(missing, Err("local CorePackages = game:GetService(\"CorePackages\")\n"));
+    }
+
+    #[test]
+    fn gui_gamepad_queries_follow_the_device_table() {
+        use crate::runtime::ext::GamepadDevice;
+        use crate::runtime::{RunMode, Runtime, Side, World};
+        use rustudio_core::doc::Document;
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        world(&rt.lua).unwrap().input.gamepads[0] = Some(GamepadDevice {
+            keys: vec!["ButtonA", "ButtonB", "Thumbstick1"],
+            held: vec!["ButtonA"],
+            axes: vec![("Thumbstick1", [0.5, 0.0])],
+        });
+        let run = |src: &str| rt.lua.load(src).set_name("=harness").exec().unwrap();
+        run(r#"
+            local UIS = game:GetService("UserInputService")
+            local P1, P2, K = Enum.UserInputType.Gamepad1, Enum.UserInputType.Gamepad2, Enum.KeyCode
+            assert(UIS.GamepadEnabled == true)
+            local pads = UIS:GetConnectedGamepads()
+            assert(#pads == 1 and pads[1] == P1)
+            assert(UIS:GetGamepadConnected(P1) and not UIS:GetGamepadConnected(P2))
+            assert(#UIS:GetNavigationGamepads() == 0)
+            UIS:SetNavigationGamepad(P1, true)
+            assert(UIS:IsNavigationGamepad(P1))
+            local nav = UIS:GetNavigationGamepads()
+            assert(#nav == 1 and nav[1] == P1)
+
+            assert(UIS:GamepadSupports(P1, K.ButtonA) == true)
+            assert(UIS:GamepadSupports(P1, K.Thumbstick1) == true)
+            assert(UIS:GamepadSupports(P1, K.ButtonY) == false)
+            assert(UIS:GamepadSupports(P2, K.ButtonA) == false)
+            local codes = UIS:GetSupportedGamepadKeyCodes(P1)
+            assert(#codes == 3 and codes[1] == K.ButtonA and codes[2] == K.ButtonB and codes[3] == K.Thumbstick1,
+                #codes)
+            assert(#UIS:GetSupportedGamepadKeyCodes(P2) == 0)
+
+            local state = UIS:GetGamepadState(P1)
+            assert(#state == 3, #state)
+            local by = {}
+            for _, io in state do
+                assert(typeof(io) == "Instance" and io:IsA("InputObject") and io.UserInputType == P1)
+                by[io.KeyCode] = io
+            end
+            assert(by[K.ButtonA].UserInputState == Enum.UserInputState.Begin)
+            assert(by[K.ButtonA].Position == Vector3.zero)
+            assert(by[K.ButtonB].UserInputState == Enum.UserInputState.End)
+            assert(by[K.Thumbstick1].UserInputState == Enum.UserInputState.Change)
+            assert(by[K.Thumbstick1].Position == Vector3.new(0.5, 0, 0), tostring(by[K.Thumbstick1].Position))
+            assert(#UIS:GetGamepadState(P2) == 0)
+
+            assert(UIS:IsGamepadButtonDown(P1, K.ButtonA))
+            assert(not UIS:IsGamepadButtonDown(P1, K.ButtonB))
+            assert(not UIS:IsGamepadButtonDown(P2, K.ButtonA))
+            __rs_input_event("Begin", "Gamepad1", "ButtonB", 0, 0, 0, 0, 0, false)
+            __rs_input_event("End", "Gamepad1", "ButtonA", 0, 0, 0, 0, 0, false)
+            __rs_input_event("Begin", "Gamepad1", "ButtonY", 0, 0, 0, 0, 0, false)
+            __rs_input_event("Change", "Gamepad1", "Thumbstick1", 0, 0, 0, -0.5, 0, false)
+            assert(UIS:IsGamepadButtonDown(P1, K.ButtonB) and not UIS:IsGamepadButtonDown(P1, K.ButtonA))
+            assert(not UIS:IsGamepadButtonDown(P1, K.ButtonY))
+        "#);
+        world(&rt.lua).unwrap().input.gamepads[0] = None;
+        run(r#"
+            local UIS = game:GetService("UserInputService")
+            local P1, K = Enum.UserInputType.Gamepad1, Enum.KeyCode
+            assert(not UIS:GetGamepadConnected(P1))
+            assert(#UIS:GetConnectedGamepads() == 0)
+            assert(#UIS:GetNavigationGamepads() == 0)
+            assert(not UIS:GamepadSupports(P1, K.ButtonA))
+            assert(#UIS:GetSupportedGamepadKeyCodes(P1) == 0)
+            assert(#UIS:GetGamepadState(P1) == 0)
+            assert(not UIS:IsGamepadButtonDown(P1, K.ButtonA))
+        "#);
     }
 }

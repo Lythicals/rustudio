@@ -7315,6 +7315,9 @@ impl Game {
                         frame.inputs.extend(s.virtual_pad.release_all());
                     }
                     s.virtual_pad.heard = accepts_gamepad;
+                    if let Some(slot) = s.virtual_pad.slot {
+                        frame.devices[slot] = Some(s.virtual_pad.device());
+                    }
                     frame
                 })
                 .unwrap_or_default()
@@ -7676,7 +7679,7 @@ impl Game {
             phase.fire_humanoid_all(rt, Some(&map_s2c), true);
             phase.fire_npcs(rt, Some(&map_s2c));
             if let Some(mut w) = rt.world_mut() {
-                w.input.gamepads = gamepads.connected;
+                w.input.gamepads = gamepads.devices.clone();
             }
             if let Some(uis) = cuis {
                 let pad = |i: usize| {
