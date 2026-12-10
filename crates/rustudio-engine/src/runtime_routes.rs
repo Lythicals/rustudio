@@ -1512,9 +1512,15 @@ unsafe fn fast_namecall(
                                     let mut map = c.borrow_mut();
                                     *map.entry((inline_class, prop_u)).or_insert_with(|| {
                                         let cls = inline_class.as_str();
+                                        if prop_hidden_from_scripts(cls, prop)
+                                            || matches!(prop, "name" | "parent" | "className")
+                                            || route(inline_class, prop, -1).restricted
+                                        {
+                                            return None;
+                                        }
                                         let desc = prop_desc(cls, prop);
                                         let is_prop = desc.is_some()
-                                            || matches!(prop, "Name" | "Parent" | "ClassName" | "name" | "parent" | "className")
+                                            || matches!(prop, "Name" | "Parent" | "ClassName")
                                             || rustudio_core::api::get()
                                                 .and_then(|a| a.lookup(cls, prop))
                                                 .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property);
@@ -1843,11 +1849,22 @@ unsafe fn fast_namecall(
                                         let k_cf = rustudio_core::ukey!("CFrame");
                                         let k_pp = rustudio_core::ukey!("PrimaryPart");
                                         let k_wp = rustudio_core::ukey!("WorldPivotData");
-                                        let primary_moves = matches!(
-                                            w.d().prop_key(r, k_pp),
+                                        let primary_info = match w.d().prop_key(r, k_pp) {
                                             Some(Variant::Ref(pp))
-                                                if pp.is_some() && matches!(w.d().prop_key(pp, k_cf), Some(Variant::CFrame(_)))
-                                        );
+                                                if pp.is_some() && matches!(w.d().prop_key(pp, k_cf), Some(Variant::CFrame(_))) =>
+                                            {
+                                                let off = match w.d().prop(pp, "PivotOffset") {
+                                                    Some(Variant::CFrame(o)) => {
+                                                        let xf = Xform::from_cframe(&o);
+                                                        (xf.pos != Vec3::ZERO || xf.rot != glam::Mat3::IDENTITY).then_some(xf)
+                                                    }
+                                                    _ => None,
+                                                };
+                                                Some((pp, off))
+                                            }
+                                            _ => None,
+                                        };
+                                        let primary_moves = primary_info.is_some();
                                         let doc = w.dm();
                                         for &(p, _) in part_list.iter() {
                                             let cur_cf = match doc.dom.get_by_ref(p).and_then(|i| i.properties.get(&k_cf)) {
@@ -1857,7 +1874,13 @@ unsafe fn fast_namecall(
                                                     _ => continue,
                                                 },
                                             };
-                                            let moved = cf_mul(&delta, &cur_cf).orthonormalized();
+                                            let moved = if let Some((_, off)) = primary_info.filter(|(pp, _)| *pp == p) {
+                                                rustudio_core::math::cf32::stored_part(
+                                                    off.map_or(target, |o| cf_mul(&target, &cf_inv(&o))),
+                                                )
+                                            } else {
+                                                rustudio_core::math::cf32::stored_part(cf_mul(&delta, &cur_cf))
+                                            };
                                             if let Some(inst) = doc.dom.get_by_ref_mut(p) {
                                                 inst.properties.insert(k_cf, Variant::CFrame(moved.to_cframe()));
                                             }

@@ -2042,6 +2042,26 @@ fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>
     }
     None
 }
+fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua::Result<String> {
+    if prop_hidden_from_scripts(class, p) {
+        return Err(rt_err(format!("{p} is not a scriptable property.")));
+    }
+    if matches!(p, "name" | "parent" | "className") {
+        return Err(rt_err(format!("{p} is not a valid property name.")));
+    }
+    let desc = prop_desc(class, p);
+    let is_prop = desc.is_some()
+        || matches!(p, "Name" | "Parent" | "ClassName")
+        || rustudio_core::api::get()
+            .and_then(|a| a.lookup(class, p))
+            .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property);
+    if !is_prop {
+        return Err(rt_err(format!("{p} is not a valid property name.")));
+    }
+    security::index_hook(lua, r, p)?;
+    Ok(desc.map_or(p, |(c, _, _)| c).to_string())
+}
+
 
 /// Reflected property metadata for `TweenService:Create` validation.
 pub(crate) fn tween_prop_info(
@@ -2355,6 +2375,10 @@ fn lua_to_variant_for(
         VariantType::PhysicalProperties if matches!(v, Value::Nil) => {
             Variant::PhysicalProperties(rbx_types::PhysicalProperties::Default)
         }
+        VariantType::Region3int16 => match crate::ltypes::datatype_to_variant(v) {
+            Some(var) if var.ty() == VariantType::Region3int16 => var,
+            _ => return Err(rt_err(format!("Unable to set property {prop}, type Region3int16"))),
+        },
         other => match crate::ltypes::datatype_to_variant(v) {
             Some(var) if var.ty() == other => var,
             _ => {
@@ -3197,18 +3221,13 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
         "GetPropertyChangedSignal" => {
             let p = str1()?;
             let p = p.split('\0').next().unwrap_or(p);
-            let is_prop = prop_desc(class, p).is_some()
-                || matches!(p, "Name" | "Parent" | "ClassName" | "name" | "parent" | "className")
-                || rustudio_core::api::get()
-                    .and_then(|a| a.lookup(class, p))
-                    .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property);
-            if !is_prop {
-                return Some(Err(rt_err(format!("{p} is not a valid property name."))));
-            }
-            let canon = prop_desc(class, p).map_or(p, |(c, _, _)| c);
+            let canon = match validate_prop_changed_signal(lua, r, class, p) {
+                Ok(c) => c,
+                Err(e) => return Some(Err(e)),
+            };
             let mut buf = String::with_capacity(8 + canon.len());
             buf.push_str("Changed:");
-            buf.push_str(canon);
+            buf.push_str(&canon);
             signal(lua, r, &buf).map(|v| (Fv::V(v), true))
         }
         _ => return None,
@@ -5106,8 +5125,35 @@ fn store_prop_in_world(
             }
         }
     }
-    if matches!(v, Variant::CFrame(_)) && w.d().prop_key(r, key).as_ref() == Some(&v) {
-        return Ok(());
+    let is_float_val = matches!(
+        v,
+        Variant::Float32(_)
+            | Variant::Float64(_)
+            | Variant::Vector3(_)
+            | Variant::Vector2(_)
+            | Variant::Color3(_)
+            | Variant::CFrame(_)
+            | Variant::UDim(_)
+            | Variant::UDim2(_)
+    );
+    if is_float_val {
+        let existing_prop = w.d().prop_key(r, key);
+        if existing_prop.as_ref() == Some(&v) {
+            return Ok(());
+        }
+        if existing_prop.is_none() {
+            let dflt = w.d().class_of(r).and_then(|c| {
+                doc::studio_default(c.as_str(), name).or_else(|| {
+                    let db = doc::db();
+                    db.classes
+                        .get(c.as_str())
+                        .and_then(|cd| db.find_default_property(cd, name).cloned())
+                })
+            });
+            if dflt.as_ref() == Some(&v) {
+                return Ok(());
+            }
+        }
     }
     let changed = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
@@ -5212,9 +5258,9 @@ fn store_prop_in_world(
         // A part's Size changes its mass: Studio fires Changed for Size,
         // then AssemblyMass, then Mass (checks/plugins/services/captures/
         // misc2.txt `part.size.changed`).
-        let class = if matches!(name, "Size" | "Value" | "TeamColor" | "Neutral") { w.d().class_of(r) } else { None };
+        let class = if matches!(name, "Size" | "CFrame" | "Value" | "TeamColor" | "Neutral") { w.d().class_of(r) } else { None };
         let mass_changed = name == "Size" && class.is_some_and(|c| doc::is_a(&c, "BasePart"));
-        // A Player's TeamColor / Neutral or a Team's TeamColor moves players
+        let part_cf_changed = name == "CFrame" && class.is_some_and(|c| doc::is_a(&c, "BasePart"));
         // between teams once Changed for it is queued (as in Roblox).
         let team_link = matches!(name, "TeamColor" | "Neutral") && class.is_some_and(|c| c == "Player" || c == "Team");
         // Nobody listening to this instance or to game.ItemChanged
@@ -5244,6 +5290,12 @@ fn store_prop_in_world(
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![pname]);
         w.fire(r, &format!("Changed:{name}"), vec![]);
+        if part_cf_changed {
+            for k in ["Position", "Orientation", "Rotation"] {
+                w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
+                w.fire(r, &format!("Changed:{k}"), vec![]);
+            }
+        }
         if mass_changed {
             for k in ["AssemblyMass", "Mass"] {
                 w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
@@ -5878,7 +5930,7 @@ fn newindex_routed(
                 };
                 store_prop(lua, r, "CFrame", Variant::CFrame(nx.to_cframe()))?;
                 adjust_joints_after_part_move(lua, r)?;
-                return fire_changed(lua, r, key);
+                return Ok(());
             }
             "BrickColor" | "brickColor" => {
                 let b = opt_ud::<LBrickColor>(&value)
@@ -7222,9 +7274,29 @@ pub(crate) fn model_parts_map<T>(
 }
 
 fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, is_model: bool) -> mlua::Result<()> {
-    let pivot = {
+    let (pivot, direct_root) = {
         let w = world(lua)?;
-        primary.map_or_else(|| model_pivot(&w, r), |(_, frame)| frame)
+        let pv = primary.map_or_else(|| model_pivot(&w, r), |(_, frame)| frame);
+        let root = if let Some((pr, _)) = primary {
+            Some((pr, None))
+        } else if is_model {
+            match w.d().prop(r, "PrimaryPart") {
+                Some(Variant::Ref(pr)) if pr.is_some() => {
+                    let off = match w.d().prop(pr, "PivotOffset") {
+                        Some(Variant::CFrame(o)) => {
+                            let xf = Xform::from_cframe(&o);
+                            (xf.pos != Vec3::ZERO || xf.rot != glam::Mat3::IDENTITY).then_some(xf)
+                        }
+                        _ => None,
+                    };
+                    Some((pr, off))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        (pv, root)
     };
     let parts: Vec<(Ref, Xform)> = model_parts_map(lua, r, |d, p, _| match d.prop(p, "CFrame") {
         Some(Variant::CFrame(cf)) => Some((p, Xform::from_cframe(&cf))),
@@ -7232,13 +7304,13 @@ fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, i
     })?;
     let delta = cf_mul(&target, &cf_inv(&pivot));
     for (part, frame) in parts {
-        let moved = if primary.is_some_and(|(root, _)| part == root) {
-            // The legacy method targets the part's CFrame directly.
-            // Composing a delta and its inverse perturbs the target and
-            // makes repeated exact spawn-frame checks fail.
-            target
+        let moved = if let Some((root, off)) = direct_root.filter(|(root, _)| part == *root) {
+            // Set PrimaryPart CFrame directly from target (and PivotOffset⁻¹ if non-identity)
+            // so non-orthogonal frames don't accumulate delta * frame inverse drift.
+            let _ = root;
+            rustudio_core::math::cf32::stored_part(off.map_or(target, |o| cf_mul(&target, &cf_inv(&o))))
         } else {
-            cf_mul(&delta, &frame).orthonormalized()
+            rustudio_core::math::cf32::stored_part(cf_mul(&delta, &frame))
         };
         store_prop(lua, part, "CFrame", Variant::CFrame(moved.to_cframe()))?;
     }
@@ -8022,10 +8094,16 @@ fn call_method_routed(
             if class == "Terrain" {
                 return Err(rt_err("Cannot Clone() Terrain"));
             }
-            if matches!(
-                world(lua)?.d().prop(this, "Archivable"),
-                Some(Variant::Bool(false))
-            ) {
+            if matches!(class, "StarterPlayerScripts" | "StarterCharacterScripts") {
+                let full = world(lua)?.full_name(this);
+                return Err(rt_err(format!("{full} cannot be cloned")));
+            }
+            if matches!(class, "PlayerGui" | "PlayerScripts" | "GetTextBoundsParams")
+                || matches!(
+                    world(lua)?.d().prop(this, "Archivable"),
+                    Some(Variant::Bool(false))
+                )
+            {
                 return one(Value::Nil);
             }
             // Studio : during client resimulation, recycle a
@@ -8181,15 +8259,7 @@ fn call_method_routed(
             let p = arg_str_lua(lua, &args, 1)?;
             let p = p.split('\0').next().unwrap_or(&p);
             let (class, _, _) = inst_meta(lua, this)?;
-            let is_prop = prop_desc(&class, p).is_some()
-                || matches!(p, "Name" | "Parent" | "ClassName" | "name" | "parent" | "className")
-                || rustudio_core::api::get()
-                    .and_then(|a| a.lookup(&class, p))
-                    .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property);
-            if !is_prop {
-                return Err(rt_err(format!("{p} is not a valid property name.")));
-            }
-            let canon = prop_desc(&class, p).map_or(p, |(c, _, _)| c);
+            let canon = validate_prop_changed_signal(lua, this, &class, p)?;
             one(signal(lua, this, &format!("Changed:{canon}"))?)
         }
         "GetAttributeChangedSignal" => {
@@ -8525,10 +8595,8 @@ function task.wait(t)
 end
 function wait(t)
     can_yield("thread is not yieldable")
-    if t ~= nil and type(t) ~= "number" then
-        error("invalid argument #1 to 'wait' (number expected, got " .. typeof(t) .. ")", 2)
-    end
-    rs_wait(running(), t or 0, true)
+    local dur = tonumber(t) or 0
+    rs_wait(running(), dur, true)
     local elapsed = yield()
     return elapsed, time()
 end
@@ -8753,8 +8821,8 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
     name = rs_cast_str(name)
     local c = self:FindFirstChild(name)
     if c then return c end
+    can_yield("thread is not yieldable")
     -- Studio names the instance as it was at the call (a test place's
-    -- CharacterAdded handler: 'Player:WaitForChild("Torso")', unparented).
     local start, warned, full = time(), false, self:GetFullName()
     -- Studio's warning names the script line that waits, not this prelude.
     local lvl, src, line = 2, nil, nil
@@ -8832,8 +8900,35 @@ function __rs_lua_methods.Invoke(self, ...)
     local cb, ident, owner = __rs_wait_callback(self, "OnInvoke")
     local n = select("#", ...)
     local args = table.pack(rs_copy_invoke(n + 1, ...))
-    local res = table.pack(__rs_invoke_callback(cb, ident, owner, table.unpack(args, 1, args.n)))
-    return rs_copy_invoke(res.n, table.unpack(res, 1, res.n))
+    local done, ok, res = false, false, nil
+    local waiter = nil
+    local co = coroutine.create(function()
+        local prev_id, prev_owner = rs_push_ctx(ident, owner)
+        local r = table.pack(pcall(cb, table.unpack(args, 1, args.n)))
+        rs_restore_ctx(prev_id, prev_owner)
+        ok = r[1]
+        res = r
+        done = true
+        if waiter then
+            local w = waiter
+            waiter = nil
+            task.spawn(w)
+        end
+    end)
+    coroutine.resume(co)
+    if not done then
+        can_yield("thread is not yieldable")
+        waiter = running()
+        yield()
+    end
+    if not ok then
+        error(res[2], 0)
+    end
+    local out_n = res.n - 1
+    if out_n <= 0 then
+        return
+    end
+    return rs_copy_invoke(out_n, table.unpack(res, 2, res.n))
 end
 function __rs_lua_methods.InvokeServer(self, ...)
     member(self, "RemoteFunction", "InvokeServer")
@@ -9002,6 +9097,47 @@ pub(crate) mod table_copy {
         Ok(())
     }
 
+    fn raw_tostring_key(lua: &Lua, k: &Value) -> mlua::Result<String> {
+        let tostring: Function = lua.globals().get("tostring")?;
+        let mut out: Option<String> = None;
+        let mut err_str: Option<String> = None;
+        let mut raw_thrown = false;
+        unsafe {
+            lua.exec_raw::<()>((tostring, k.clone()), |l| {
+                use mlua::ffi;
+                if ffi::lua_pcall(l, 1, 1, 0) == 0 {
+                    let mut len = 0usize;
+                    let p = ffi::lua_tolstring(l, -1, &mut len);
+                    if !p.is_null() {
+                        out = Some(String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, len)).into_owned());
+                    } else {
+                        out = Some(String::new());
+                    }
+                    ffi::lua_pop(l, 1);
+                } else if ffi::lua_type(l, -1) == ffi::LUA_TSTRING {
+                    let mut len = 0usize;
+                    let p = ffi::lua_tolstring(l, -1, &mut len);
+                    if !p.is_null() {
+                        err_str = Some(String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, len)).into_owned());
+                    } else {
+                        err_str = Some(String::new());
+                    }
+                    ffi::lua_pop(l, 1);
+                } else {
+                    ffi::lua_setfield(l, ffi::LUA_REGISTRYINDEX, c"__rs_raw_err".as_ptr());
+                    raw_thrown = true;
+                }
+            })?;
+        }
+        if raw_thrown {
+            return Err(rt_err(crate::cmeta::RAW_ERROR));
+        }
+        if let Some(e) = err_str {
+            return Err(rt_err(e));
+        }
+        Ok(out.unwrap_or_default())
+    }
+
     fn capture_inner(
         lua: &Lua,
         v: &Value,
@@ -9034,8 +9170,19 @@ pub(crate) mod table_copy {
                         entries.push((SentKey::Index(i as i64), copied));
                     }
                 } else {
-                    for pair in t.pairs::<Value, Value>() {
-                        let (k, val) = pair?;
+                    let next_fn: Function = lua.globals().get("next")?;
+                    let mut cur_key = Value::Nil;
+                    loop {
+                        let (k, val): (Value, Value) = match next_fn.call((t.clone(), cur_key)) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                path.pop();
+                                return Err(e);
+                            }
+                        };
+                        if k.is_nil() {
+                            break;
+                        }
                         let key = match &k {
                             Value::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
                             Value::Integer(i) => i.to_string(),
@@ -9052,8 +9199,7 @@ pub(crate) mod table_copy {
                                 return Err(rt_err("Invalid table key type used"));
                             }
                             _ => {
-                                let tostring: Function = lua.globals().get("tostring")?;
-                                let text: String = match tostring.call(k.clone()) {
+                                let text = match raw_tostring_key(lua, &k) {
                                     Ok(s) => s,
                                     Err(e) => {
                                         path.pop();
@@ -9066,6 +9212,7 @@ pub(crate) mod table_copy {
                         };
                         let copied = capture_inner(lua, &val, height + 2, false, path, tally)?;
                         entries.push((SentKey::Name(key), copied));
+                        cur_key = k;
                     }
                 }
                 path.pop();
@@ -9554,7 +9701,23 @@ impl Runtime {
             use mlua::ffi;
             unsafe {
                 let n = ffi::lua_gettop(l);
-                if n == 1 && ffi::lua_type(l, 1) == ffi::LUA_TSTRING && !in_simulation() {
+                if n == 0 {
+                    ffi::luaL_where(l, 1);
+                    ffi::lua_pushstring(l, c"missing argument #1 to 'new' (string expected)".as_ptr());
+                    ffi::lua_concat(l, 2);
+                    ffi::lua_error(l);
+                }
+                let ty1 = ffi::lua_type(l, 1);
+                if ty1 != ffi::LUA_TSTRING && ty1 != ffi::LUA_TNUMBER {
+                    let got = crate::dtmeta::type_name_at_public(l, 1);
+                    let msg = format!("invalid argument #1 to 'new' (string expected, got {got})");
+                    ffi::luaL_where(l, 1);
+                    ffi::lua_pushlstring(l, msg.as_ptr() as *const std::ffi::c_char, msg.len());
+                    drop(msg);
+                    ffi::lua_concat(l, 2);
+                    ffi::lua_error(l);
+                }
+                if n == 1 && ty1 == ffi::LUA_TSTRING && !in_simulation() {
                     let mut len = 0usize;
                     let p = ffi::lua_tolstring(l, 1, &mut len);
                     if !p.is_null() {
@@ -10027,7 +10190,7 @@ impl Runtime {
             }
             Ok(out)
         })?;
-        g.set("__rs_copy_invoke", rs_copy_invoke)?;
+        g.set("__rs_copy_invoke", crate::cmeta::wrap_named(lua, "__rs_copy_invoke", rs_copy_invoke)?)?;
         g.set(
             "time",
             lua.create_function(|lua, ()| {
@@ -10346,6 +10509,15 @@ impl Runtime {
                     } else if ffi::lua_type(l, 1) == ffi::LUA_TNUMBER {
                         Some(ffi::lua_tonumber(l, 1))
                     } else {
+                        if ffi::lua_isyieldable(l) != 0 {
+                            let got = crate::dtmeta::type_name_at_public(l, 1);
+                            let msg = format!("invalid argument #1 to 'wait' (number expected, got {got})");
+                            ffi::luaL_where(l, 1);
+                            ffi::lua_pushlstring(l, msg.as_ptr() as *const std::ffi::c_char, msg.len());
+                            drop(msg);
+                            ffi::lua_concat(l, 2);
+                            ffi::lua_error(l);
+                        }
                         None
                     };
                     if let Some(t) = t_opt {
@@ -11290,6 +11462,46 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if let Some(stop_fn) = stop_lua_signals {
             lua.set_named_registry_value("rs_stop_lua_signals", stop_fn)?;
         }
+        // Studio 0.747: task.synchronize / task.desynchronize require an Actor descendant
+        // and (when actually changing phase) a yieldable thread.
+        lua.load(
+            r#"
+            local parallel = setmetatable({}, { __mode = "k" })
+            local orig_sync, orig_desync = task.synchronize, task.desynchronize
+            local function synchronize(...)
+                if not __rs_caller_vm() then
+                    error("task.synchronize() may only be called from a script that is a descendant of an Actor", 0)
+                end
+                local co = coroutine.running()
+                if parallel[co] ~= true then
+                    return
+                end
+                if not coroutine.isyieldable() then
+                    error("thread is not yieldable", 0)
+                end
+                parallel[co] = nil
+                return orig_sync(...)
+            end
+            local function desynchronize(...)
+                if not __rs_caller_vm() then
+                    error("task.desynchronize() may only be called from a script that is a descendant of an Actor", 0)
+                end
+                local co = coroutine.running()
+                if parallel[co] == true then
+                    return
+                end
+                if not coroutine.isyieldable() then
+                    error("thread is not yieldable", 0)
+                end
+                parallel[co] = true
+                return orig_desync(...)
+            end
+            task.synchronize = synchronize
+            task.desynchronize = desynchronize
+            "#,
+        )
+        .set_name("=rustudio.task_sync")
+        .exec()?;
         if let Ok(lm) = g.get::<Table>("__rs_lua_methods") {
             if let Ok(orig) = lm.get::<Function>("SetSharedTable") {
                 let wrapped = lua.create_function(move |_, args: mlua::MultiValue| {

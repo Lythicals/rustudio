@@ -286,6 +286,10 @@ unsafe fn type_name_at(l: *mut ffi::lua_State, idx: c_int) -> String {
         out
     }
 }
+pub(crate) unsafe fn type_name_at_public(l: *mut ffi::lua_State, idx: c_int) -> String {
+    unsafe { type_name_at(l, idx) }
+}
+
 
 /// `luaL_typeerror` with a Rust type name (copied into Lua first).
 unsafe fn typeerror(l: *mut ffi::lua_State, narg: c_int, tname: &str) -> ! {

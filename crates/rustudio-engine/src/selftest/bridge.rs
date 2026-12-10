@@ -523,7 +523,7 @@ for _, l in out do print(l) end
         &text,
         &[
             r#"pos 4, 5, 6 4, 5, 6, 0.87758255, 0, 0.47942555, 0, 1, 0, -0.47942555, 0, 0.87758255"#,
-            r#"changed 10 2 Transparency,Color,CFrame,Position,CFrame,Anchored,Anchored,Size,AssemblyMass,Mass"#,
+            r#"changed 15 2 Transparency,Color,CFrame,Position,Orientation,Rotation,CFrame,Position,Orientation,Rotation,Anchored,Anchored,Size,AssemblyMass,Mass"#,
             r#"color 1, 0, 0 Really red 0.5"#,
             r#"gui 0.5, 0.25, 1 {0.5, 10}, {0, 20} {0, 3}, {0, 4} false 0.25"#,
             r#"ortho 1, 2, 3, 1, 0, 0, 0, 1, 0, 0, 0, 1"#,
