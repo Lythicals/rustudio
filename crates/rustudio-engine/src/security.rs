@@ -259,6 +259,13 @@ fn rules() -> Option<&'static Rules> {
         .as_ref()
 }
 
+/// Whether the member security rules loaded. Place scripts don't run without
+/// them (`run_script_as`): every restricted-member check depends on them, and
+/// running with none would let a game script call anything.
+pub fn rules_ready() -> bool {
+    rules().is_some()
+}
+
 /// Every restricted member name (any class): the hot path's one lookup.
 pub fn restricted_names() -> Option<&'static FxHashSet<&'static str>> {
     static NAMES: OnceLock<FxHashSet<&'static str>> = OnceLock::new();
@@ -1340,6 +1347,48 @@ mod tests {
         assert!(!rt.world_mut().unwrap().shutdown_requested);
         with_main_identity(&rt.lua, CORE, || rt.lua.load("game:Shutdown()").exec()).unwrap();
         assert!(rt.world_mut().unwrap().shutdown_requested);
+    }
+
+    #[test]
+    fn security_rules_fail_closed() {
+        assert!(super::parse("not json").is_none());
+        assert!(super::parse(r#"{"Classes":"bad"}"#).is_none());
+        assert!(super::rules_ready());
+    }
+
+    #[test]
+    fn set_core_copies_values_and_runs_at_registrant_identity() {
+        let (rt, _) = client("");
+        with_main_identity(&rt.lua, CORE, || {
+            rt.lua
+                .load(
+                    r#"game:GetService("StarterGui"):RegisterSetCore("ProbeCore", function(v)
+                        _G.probe = {
+                            privileged = pcall(settings),
+                            mt = getmetatable(v),
+                            fn = v.f,
+                            x = v.x,
+                            nested = v.t and getmetatable(v.t),
+                        }
+                    end)"#,
+                )
+                .exec()
+        })
+        .unwrap();
+        let out: String = with_main_identity(&rt.lua, GAME, || {
+            rt.lua
+                .load(
+                    r#"local hits = 0
+                    local evil = setmetatable({}, {__index = function() hits += 1 end})
+                    local v = setmetatable({x = 1, f = print, t = evil}, {__index = function() hits += 1 end})
+                    game:GetService("StarterGui"):SetCore("ProbeCore", v)
+                    local p = _G.probe
+                    return string.format("%s %s %s %s %s %d", tostring(p.privileged), tostring(p.mt), tostring(p.fn), tostring(p.x), tostring(p.nested), hits)"#,
+                )
+                .eval()
+        })
+        .unwrap();
+        assert_eq!(out, "true nil nil 1 nil 0");
     }
 
 }

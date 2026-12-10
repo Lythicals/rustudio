@@ -762,6 +762,9 @@ pub struct Cache {
 
 struct Budget {
     start: Option<Instant>,
+    /// Once a resume times out, every subsequent interrupt edge keeps erroring
+    /// so `pcall` loops cannot catch the timeout and keep spinning.
+    timed_out: bool,
 }
 
 /// Runs blocking work (a download a Roblox call would yield for, e.g.
@@ -877,6 +880,16 @@ mod interrupt_watchdog {
         if cb != 0 {
             let cb = cb as *mut ffi::lua_Callbacks;
             unsafe { std::ptr::write_volatile(&mut (*cb).interrupt, None) };
+        }
+    }
+
+    /// Arms `cb`'s interrupt now (a timed-out resume: every edge checks).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn rearm(cb: usize) {
+        let vms = VMS.lock().unwrap();
+        if let Some(&(c, proc)) = vms.iter().find(|e| e.0 == cb) {
+            let c = c as *mut ffi::lua_Callbacks;
+            unsafe { std::ptr::write_volatile(&mut (*c).interrupt, Some(std::mem::transmute::<usize, Proc>(proc))) };
         }
     }
 
@@ -7603,7 +7616,7 @@ impl Runtime {
         sig_mt.raw_set("__mode", "vs").map_err(|e| e.to_string())?;
         sigs.set_metatable(Some(sig_mt)).map_err(|e| e.to_string())?;
         lua.set_app_data(Cache { weak: Some(weak), sigs: Some(sigs), ..Default::default() });
-        lua.set_app_data(Budget { start: None });
+        lua.set_app_data(Budget { start: None, timed_out: false });
         lua.set_app_data(ChildIndex::default());
         lua.set_app_data(ProfileDepth::default());
         security::install_thread_hook(&lua).map_err(|e| e.to_string())?;
@@ -7615,13 +7628,17 @@ impl Runtime {
         }
         .map_err(|e| e.to_string())?;
         lua.set_interrupt(move |lua| {
+            // A resume that timed out stays interrupted at every edge.
+            if lua.app_data_ref::<Budget>().is_some_and(|b| b.timed_out && b.start.is_some()) {
+                return Err(rt_err("Script timeout: exhausted allowed execution time"));
+            }
             // On native, armed periodically by interrupt_watchdog: one check, then off.
             // On wasm32, interrupt_watchdog::wasm_trampoline only forwards every
             // 65,536 edges so we reach here rarely without per-edge callback overhead.
             #[cfg(not(target_arch = "wasm32"))]
             interrupt_watchdog::disarm(callbacks);
-            if let Some(b) = lua.app_data_ref::<Budget>() {
-                if let Some(s) = b.start {
+            let start = lua.app_data_ref::<Budget>().and_then(|b| b.start);
+            if let Some(s) = start {
                     // Studio Settings > Debugger > Script Timeout Length
                     // (0 or less: no limit; the default without the store).
                     // Edit-mode plugins (e.g. Rojo initial sync decoding msgpack
@@ -7655,6 +7672,12 @@ impl Runtime {
                             .find(|(s, _)| {
                                 !s.is_empty() && !s.starts_with("rustudio.") && s != "[C]"
                             });
+                        if let Some(mut b) = lua.app_data_mut::<Budget>() {
+                            b.timed_out = true;
+                        }
+                        // Keep the interrupt armed (see Budget::timed_out).
+                        #[cfg(not(target_arch = "wasm32"))]
+                        interrupt_watchdog::rearm(callbacks);
                         return Err(rt_err(match at {
                             Some((s, Some(l))) => {
                                 format!("{s}:{l}: Script timeout: exhausted allowed execution time")
@@ -7665,7 +7688,6 @@ impl Runtime {
                             None => "Script timeout: exhausted allowed execution time".to_string(),
                         }));
                     }
-                }
             }
             Ok(mlua::VmState::Continue)
         });
@@ -8882,6 +8904,7 @@ impl Runtime {
             }
         }
         crate::globals_parity::sync(lua)?;
+        crate::globals_parity::freeze_libraries(lua)?;
         Ok(())
     }
 
@@ -8918,6 +8941,19 @@ impl Runtime {
     /// `run_script` at identity `ident` (plugins run at security::PLUGIN).
     pub fn run_script_as(&self, r: Ref, ident: u8) {
         let lua = &self.lua;
+        // Fail closed: no security rules, no place scripts.
+        if !security::rules_ready() {
+            if let Ok(mut w) = world(lua) {
+                if w.started.insert(r) {
+                    let full = w.full_name(r);
+                    w.output.push((
+                        Level::Error,
+                        format!("{full} did not run: rustudio's script security rules (api-dump.json) are missing or invalid. Reinstall rustudio."),
+                    ));
+                }
+            }
+            return;
+        }
         if let Ok(mut w) = world(lua) {
             if !w.started.insert(r) {
                 return;
@@ -9999,6 +10035,7 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if outermost {
         if let Some(mut b) = lua.app_data_mut::<Budget>() {
             b.start = None;
+            b.timed_out = false;
         }
     }
     if let Err(e) = r {
@@ -10112,6 +10149,11 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, r)?), vm)?;
     // A Script inside a loaded plugin's tree also gets `plugin`.
     domains::script_env(lua, r, &env)?;
+    // CoreScript modules and plugin scripts don't share game scripts' _G
+    // and shared.
+    if core.is_some() || !matches!(env.raw_get::<Value>("plugin")?, Value::Nil) {
+        crate::globals_parity::use_privileged_globals(lua, &env)?;
+    }
     // A module from Studio's data model patch (CorePackages, RobloxGui's
     // Modules): Roblox's own bytecode.
     if let Some(b) = core {
@@ -10178,7 +10220,7 @@ pub(crate) fn start_core_script(lua: &Lua, name: &str, parent: Ref) -> mlua::Res
         let full = w.full_name(r);
         (r, code, full)
     };
-    let env = crate::globals_parity::new_env(lua, Some(inst_value(lua, r)?))?;
+    let env = crate::globals_parity::new_privileged_env(lua, Some(inst_value(lua, r)?))?;
     let f = lua.load(&code[..]).set_mode(mlua::chunk::ChunkMode::Binary).set_name(format!("={full}")).set_environment(env).into_function()?;
     let th = domains::assets_cloud::scene::create_thread(lua, f)?;
     security::set(&th, security::CORE);
