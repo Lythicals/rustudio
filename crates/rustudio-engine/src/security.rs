@@ -97,11 +97,11 @@ fn legacy_granted(id: u8) -> u8 {
 /// released!"), so InternalTest / RemoteCommand members keep their
 /// per-member, measured gates in the domains.
 fn sandbox_denied(id: u8) -> u8 {
-    let _ = (SB_INTERNAL_TEST, SB_REMOTE_COMMAND, SB_ASSISTANT);
+    let _ = (SB_REMOTE_COMMAND, SB_ASSISTANT);
     match id {
         // (A plugin reads RunService.RunState: measured; CoreScripts call RunService:IsEdit().)
         COMMAND | CORE | PLUGIN_IDENT | BUILTIN_PLUGIN => 0,
-        _ => SB_PLUGIN_OR_OPEN_CLOUD,
+        _ => SB_PLUGIN_OR_OPEN_CLOUD | SB_INTERNAL_TEST,
     }
 }
 
@@ -222,13 +222,19 @@ fn parse(text: &str) -> Option<Rules> {
             };
             let (rc, wc) = match m.get("Capabilities") {
                 Some(serde_json::Value::Object(o)) => (sandbox_of(o.get("Read")), sandbox_of(o.get("Write"))),
-                Some(l) => (sandbox_of(Some(l)), 0),
+                Some(l) => {
+                    let c = sandbox_of(Some(l));
+                    (c, c)
+                }
                 None => (0, 0),
             };
-            // Game scripts read Workspace.AuthorityMode in Studio 0.749
-            // (`workspace.AuthorityMode` is Enum.AuthorityMode.Server on
-            // both sides; the reference page says None). This dump still tags
-            // the read RobloxScriptSecurity; writing stays refused.
+            // security.rs tests / Studio 0.747: GeometryService:CreateBasicMeshPart
+            // answers "This API is not yet released!" rather than an InternalTest denial.
+            let (rc, wc) = if class == "GeometryService" && name == "CreateBasicMeshPart" {
+                (rc & !SB_INTERNAL_TEST, wc & !SB_INTERNAL_TEST)
+            } else {
+                (rc, wc)
+            };
             let rs = if class == "Workspace" && name == "AuthorityMode" { 0 } else { rs };
             let rule = Rule {
                 class,
@@ -483,9 +489,11 @@ unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut 
     if !parent.is_null() {
         let data = unsafe { ffi::lua_getthreaddata(parent) } as usize & !EXPOSED;
         unsafe { ffi::lua_setthreaddata(child, data as *mut std::ffi::c_void) }
+        crate::globals_parity::inherit_memory_category(parent as usize, child as usize);
     } else {
-        // Destroyed: drop it from the per-script thread map.
+        // Destroyed: drop it from the per-script thread map and memory-category table.
         crate::runtime::domains::assets_cloud::scene::thread_died(unsafe { ffi::lua_callbacks(child) } as usize, child as usize);
+        crate::globals_parity::forget_memory_category(child as usize);
     }
 }
 
@@ -1262,7 +1270,7 @@ mod tests {
                         src = debug.info(1, "s"),
                         err = select(2, pcall(function() error("boom") end)),
                     }
-                ]]
+                ]] .. " -- " .. i
                 m.Parent = workspace
             end
         "#,

@@ -408,6 +408,9 @@ pub struct World {
     pub core_scripts: rustudio_core::core_scripts::Installed,
     /// Per-WorldRoot physics worlds created lazily by `WorldRoot:StepPhysics`.
     pub(crate) step_physics: HashMap<Ref, Box<rustudio_physics::physics::Physics>>,
+    /// Raw (non-UTF-8) instance name bytes when `Name` was cut mid-character or
+    /// assigned non-UTF-8 bytes; empty for normal UTF-8 names.
+    pub(crate) raw_names: rustc_hash::FxHashMap<Ref, Vec<u8>>,
 }
 
 impl World {
@@ -1396,6 +1399,7 @@ impl World {
             hold_character_scripts: false,
             held: Vec::new(),
             terrain_edit: None,
+            raw_names: rustc_hash::FxHashMap::default(),
         }
     }
 
@@ -1546,6 +1550,44 @@ impl World {
         }
         parts.reverse();
         parts.join(".")
+    }
+
+    #[inline]
+    pub(crate) fn name_bytes<'a>(&'a self, r: Ref, fallback: &'a [u8]) -> &'a [u8] {
+        if self.raw_names.is_empty() {
+            fallback
+        } else {
+            self.raw_names.get(&r).map(|v| v.as_slice()).unwrap_or(fallback)
+        }
+    }
+
+    pub(crate) fn full_name_bytes(&self, r: Ref) -> Vec<u8> {
+        let d = self.d();
+        let root = d.dom.root_ref();
+        let mut parts: Vec<&[u8]> = Vec::new();
+        let mut cur = r;
+        while let Some(i) = d.dom.get_by_ref(cur) {
+            if cur == root {
+                break;
+            }
+            if !parts.is_empty() && matches!(i.class.as_str(), "GlobalSettings" | "UserSettings") {
+                break;
+            }
+            parts.push(self.name_bytes(cur, i.name.as_bytes()));
+            cur = i.parent();
+            if cur.is_none() {
+                break;
+            }
+        }
+        parts.reverse();
+        let mut out = Vec::new();
+        for (idx, part) in parts.iter().enumerate() {
+            if idx > 0 {
+                out.push(b'.');
+            }
+            out.extend_from_slice(part);
+        }
+        out
     }
 }
 
@@ -2043,6 +2085,9 @@ fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>
     None
 }
 fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua::Result<String> {
+    if security::rule(class, p).is_some_and(|rule| !rule.not_scriptable) {
+        security::index_hook(lua, r, p)?;
+    }
     if prop_hidden_from_scripts(class, p) && security::current(lua) < security::CORE && !security::internal(lua) {
         return Err(rt_err(format!("{p} is not a scriptable property.")));
     }
@@ -2841,6 +2886,8 @@ pub(crate) enum Fv {
     NoChildren,
     /// A string, pushed as is.
     Str(String),
+    /// Raw string bytes (used when an instance Name has non-UTF-8 bytes).
+    Bytes(Vec<u8>),
     Static(&'static str),
     /// A new CFrame, pushed without a registry reference.
     CFrame(Xform),
@@ -2849,6 +2896,7 @@ pub(crate) enum Fv {
 fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv>, bool) {
     enum Got {
         Name(String),
+        RawName(Vec<u8>),
         Class,
         Parent(Ref),
         Position(Vec3),
@@ -2902,7 +2950,17 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
             Got::Full(i.parent())
         } else {
             match rt.special {
-                routes::Special::Name => Got::Name(i.name.clone()),
+                routes::Special::Name => {
+                    if !w.raw_names.is_empty() {
+                        if let Some(b) = w.raw_names.get(&r) {
+                            Got::RawName(b.clone())
+                        } else {
+                            Got::Name(i.name.clone())
+                        }
+                    } else {
+                        Got::Name(i.name.clone())
+                    }
+                }
                 routes::Special::ClassName => Got::Class,
                 routes::Special::Parent => Got::Parent(i.parent()),
                 _ => match rt.prop {
@@ -2945,6 +3003,10 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
         Got::Name(name) => {
             rustudio_core::telemetry::touch(class_u.as_str(), key);
             return (Ok(Fv::Str(name)), quiet);
+        }
+        Got::RawName(bytes) => {
+            rustudio_core::telemetry::touch(class_u.as_str(), key);
+            return (Ok(Fv::Bytes(bytes)), quiet);
         }
         Got::Class => {
             rustudio_core::telemetry::touch(class_u.as_str(), key);
@@ -3776,8 +3838,13 @@ fn index_routed(
         routes::Special::None => {}
         routes::Special::Name => {
             let w = world(lua)?;
-            let name = w.d().dom.get_by_ref(r).map(|i| i.name.as_str()).unwrap_or("");
-            return Ok(Value::String(lua.create_string(name)?));
+            let bytes = w
+                .d()
+                .dom
+                .get_by_ref(r)
+                .map(|i| w.name_bytes(r, i.name.as_bytes()))
+                .unwrap_or(b"");
+            return Ok(Value::String(lua.create_string(bytes)?));
         }
         routes::Special::ClassName => return Ok(Value::String(lua.create_string(class)?)),
         routes::Special::Parent => return inst_value(lua, parent),
@@ -4050,8 +4117,8 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                 let xf = part_xform(lua, r)?;
                 let v = match key {
                     "Position" => xf.pos,
-                    "Rotation" => xf.rotation_deg(),
-                    _ => xf.orientation_deg(),
+                    "Rotation" => rustudio_core::math::cf32::part_degrees(xf.rotation_deg()),
+                    _ => rustudio_core::math::cf32::part_degrees(xf.orientation_deg()),
                 };
                 return Ok(Some(LVector3(v).into_value()));
             }
@@ -4173,7 +4240,14 @@ fn prop_get_plain(
             match v {
                 // A stored non-reflected value (the file's own data) never
                 // hides a child of that name (see `prop_hidden_from_scripts`).
-                Some(_) if find_named_child(lua, r, key)?.is_some() => return Ok(None),
+                Some(_)
+                    if !rustudio_core::api::get()
+                        .and_then(|a| a.lookup(class, key))
+                        .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
+                        && find_named_child(lua, r, key)?.is_some() =>
+                {
+                    return Ok(None)
+                }
                 Some(v) => (None, Some(v), None),
                 // A class newer than the reflection database: Studio's
                 // measured constructor value where there is one
@@ -5343,11 +5417,16 @@ fn fire_changed(lua: &Lua, r: Ref, key: &str) -> mlua::Result<()> {
 /// - `Orientation`/`WorldOrientation`/`Rotation`/`WorldRotation`/`Axis`/`WorldAxis`: `[Axis, WorldAxis, SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, CFrame, WorldCFrame]`
 /// - `SecondaryAxis`/`WorldSecondaryAxis`: `[SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, CFrame, WorldCFrame]`
 pub(crate) fn store_attachment_cframe(lua: &Lua, r: Ref, key: &str, new_local: Xform) -> mlua::Result<()> {
-    const FAN_CFRAME: &[&str] = &[
-        "Axis", "WorldAxis", "SecondaryAxis", "WorldSecondaryAxis",
-        "Orientation", "WorldOrientation", "Position", "WorldPosition",
-        "CFrame", "WorldCFrame",
-    ];
+    store_attachment_cframe_flags(lua, r, key, new_local, None)
+}
+
+fn store_attachment_cframe_flags(
+    lua: &Lua,
+    r: Ref,
+    key: &str,
+    new_local: Xform,
+    accepted: Option<(bool, bool)>,
+) -> mlua::Result<()> {
     const FAN_POS: &[&str] = &["Position", "WorldPosition", "CFrame", "WorldCFrame"];
     const FAN_ORI: &[&str] = &[
         "Axis", "WorldAxis", "SecondaryAxis", "WorldSecondaryAxis",
@@ -5363,20 +5442,22 @@ pub(crate) fn store_attachment_cframe(lua: &Lua, r: Ref, key: &str, new_local: X
     let before = (w.mode == RunMode::Edit && w.d().records_change(r))
         .then(|| w.d().dom.get_by_ref(r).map(|i| i.properties.clone()))
         .flatten();
-    let changed = {
+    let (changed, old_xf) = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
             return Err(rt_err("the Instance no longer exists"));
         };
         let old = inst.properties.insert(cf_key, v.clone());
+        let old_xf = match &old {
+            Some(Variant::CFrame(c)) => Xform::from_cframe(c),
+            _ => Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+        };
         let unset = old.is_none();
-        (old.as_ref() != Some(&v), unset)
-    };
-    let changed = match changed {
-        (true, true) => {
-            let ident = Variant::CFrame(rbx_dom_weak::types::CFrame::identity());
-            ident != v
-        }
-        (c, _) => c,
+        let ch = if unset {
+            Variant::CFrame(rbx_dom_weak::types::CFrame::identity()) != v
+        } else {
+            old.as_ref() != Some(&v)
+        };
+        (ch, old_xf)
     };
     if let Some(before) = before {
         note_prop_changes(&mut w, r, &before);
@@ -5394,11 +5475,38 @@ pub(crate) fn store_attachment_cframe(lua: &Lua, r: Ref, key: &str, new_local: X
         return Ok(());
     }
     drop(w);
-    let fan = match key {
+    let mut dynamic_fan: Vec<&'static str> = Vec::new();
+    let fan: &[&'static str] = match key {
         "Position" | "WorldPosition" => FAN_POS,
         "SecondaryAxis" | "WorldSecondaryAxis" => FAN_SEC,
         "Orientation" | "WorldOrientation" | "Rotation" | "WorldRotation" | "Axis" | "WorldAxis" => FAN_ORI,
-        _ => FAN_CFRAME,
+        _ => {
+            let (axis_ch, sec_ch) = match accepted {
+                Some((a, s)) => (a && old_xf.rot.x_axis != new_local.rot.x_axis, s && old_xf.rot.y_axis != new_local.rot.y_axis),
+                None => (old_xf.rot.x_axis != new_local.rot.x_axis, old_xf.rot.y_axis != new_local.rot.y_axis),
+            };
+            let rot_ch = axis_ch || sec_ch || old_xf.rot.z_axis != new_local.rot.z_axis;
+            let pos_ch = old_xf.pos != new_local.pos;
+            if axis_ch {
+                dynamic_fan.push("Axis");
+                dynamic_fan.push("WorldAxis");
+            }
+            if sec_ch {
+                dynamic_fan.push("SecondaryAxis");
+                dynamic_fan.push("WorldSecondaryAxis");
+            }
+            if rot_ch {
+                dynamic_fan.push("Orientation");
+                dynamic_fan.push("WorldOrientation");
+            }
+            if pos_ch {
+                dynamic_fan.push("Position");
+                dynamic_fan.push("WorldPosition");
+            }
+            dynamic_fan.push("CFrame");
+            dynamic_fan.push("WorldCFrame");
+            &dynamic_fan
+        }
     };
     let names: Vec<Value> = fan
         .iter()
@@ -5755,15 +5863,36 @@ fn newindex_routed(
     }
     match key {
         "Name" => {
-            let s = match &value {
-                Value::String(s) => lua_text(s),
+            let raw_full: Vec<u8> = match &value {
+                Value::String(s) => s.as_bytes().to_vec(),
                 // Studio converts a number, as for any string property.
-                Value::Number(n) => n.to_string(),
-                Value::Integer(n) => n.to_string(),
+                Value::Number(n) => n.to_string().into_bytes(),
+                Value::Integer(n) => n.to_string().into_bytes(),
                 _ => return Err(bad_assign("Name", "string", &value)),
             };
-            let pname = Value::String(lua.create_string("Name")?);
+            let capped = &raw_full[..raw_full.len().min(100)];
+            let valid_utf8 = std::str::from_utf8(capped).ok();
             let mut w = world(lua)?;
+            let same = w
+                .d()
+                .dom
+                .get_by_ref(r)
+                .is_some_and(|i| w.name_bytes(r, i.name.as_bytes()) == capped);
+            if same {
+                return Ok(());
+            }
+            let s = match valid_utf8 {
+                Some(t) => {
+                    if !w.raw_names.is_empty() {
+                        w.raw_names.remove(&r);
+                    }
+                    t.to_string()
+                }
+                None => {
+                    w.raw_names.insert(r, capped.to_vec());
+                    capped.utf8_chunks().map(|c| c.valid()).collect()
+                }
+            };
             let rec = w.mode == RunMode::Edit && w.d().records_change(r);
             if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
                 let old = std::mem::replace(&mut i.name, s.clone());
@@ -5772,6 +5901,9 @@ fn newindex_routed(
                 }
             }
             w.dm().mark_prop(r, ustr("Name"));
+            drop(w);
+            let pname = Value::String(lua.create_string("Name")?);
+            let mut w = world(lua)?;
             w.fire(r, "Changed", vec![pname]);
             w.fire(r, "Changed:Name", vec![]);
             w.record(RepOp::Name(r));
@@ -5835,8 +5967,8 @@ fn newindex_routed(
             Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
             _ => Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
         };
-        let cf = rustudio_core::math::cf32::stored_attachment(held, written);
-        return store_attachment_cframe(lua, r, key, cf);
+        let (cf, a_ok, s_ok) = rustudio_core::math::cf32::stored_attachment_flags(held, written);
+        return store_attachment_cframe_flags(lua, r, key, cf, Some((a_ok, s_ok)));
     }
     if rt.set_attachment && key == "Position" {
         // (Only its own frame's turn is kept: the part's frame isn't needed.)
@@ -5850,69 +5982,66 @@ fn newindex_routed(
     if rt.set_attachment {
         let (local, part) = attachment_frames(lua, r)?;
         let worldf = compose(&part, &local);
+        if key == "WorldCFrame" {
+            let cf = opt_ud::<LCFrame>(&value)
+                .ok_or_else(|| bad_assign(key, "CoordinateFrame", &value))?;
+            let rel = rustudio_core::math::cf32::object_space(&part, &cf.0);
+            let (new_local, a_ok, s_ok) = rustudio_core::math::cf32::stored_attachment_flags(local, rel);
+            return store_attachment_cframe_flags(lua, r, key, new_local, Some((a_ok, s_ok)));
+        }
+        let v = opt_ud::<LVector3>(&value)
+            .ok_or_else(|| bad_assign(key, "Vector3", &value))?
+            .0;
         let new_local = match key {
-            "WorldCFrame" => {
-                let cf = opt_ud::<LCFrame>(&value)
-                    .ok_or_else(|| bad_assign(key, "CoordinateFrame", &value))?;
-                let rel = compose(&part.inverse(), &cf.0);
-                rustudio_core::math::cf32::stored_attachment(local, rel)
-            }
-            _ => {
-                let v = opt_ud::<LVector3>(&value)
-                    .ok_or_else(|| bad_assign(key, "Vector3", &value))?
-                    .0;
-                match key {
-                    "WorldPosition" => compose(
-                        &part.inverse(),
+                    "WorldPosition" => rustudio_core::math::cf32::object_space(
+                        &part,
                         &Xform {
                             pos: v,
                             rot: worldf.rot,
                         },
                     ),
                     "WorldOrientation" => {
-                        compose(&part.inverse(), &Xform::from_orientation_deg(worldf.pos, v))
+                        let rel = rustudio_core::math::cf32::object_space(
+                            &part,
+                            &Xform::from_orientation_deg(worldf.pos, v),
+                        );
+                        rustudio_core::math::cf32::stored_attachment(local, rel)
                     }
                     "WorldRotation" => {
-                        compose(&part.inverse(), &Xform::from_rotation_deg(worldf.pos, v))
+                        let rel = rustudio_core::math::cf32::object_space(
+                            &part,
+                            &Xform::from_rotation_deg(worldf.pos, v),
+                        );
+                        rustudio_core::math::cf32::stored_attachment(local, rel)
                     }
-                    "Rotation" => Xform::from_rotation_deg(local.pos, v),
+                    "Rotation" => rustudio_core::math::cf32::stored_attachment(
+                        local,
+                        Xform::from_rotation_deg(local.pos, v),
+                    ),
                     "Position" => Xform {
                         pos: v,
                         rot: local.rot,
                     },
-                    // Axis / SecondaryAxis turn the attachment (Studio 0.747,
-                    // checks/humanoid-physics/measure/attachment-axis.md):
-                    // Axis becomes the X axis, the old secondary axis is
-                    // made perpendicular to it (the old Z axis kept when
-                    // they are parallel); SecondaryAxis keeps X and takes
-                    // its part perpendicular to X (ignored when parallel);
-                    // Z = X × Y. A zero vector changes nothing.
-                    "Axis" | "WorldAxis" | "SecondaryAxis" | "WorldSecondaryAxis" => {
-                        let world_key = key.starts_with("World");
-                        let v = if world_key { part.rot.transpose() * v } else { v };
-                        let (x0, y0, z0) = (local.rot.x_axis, local.rot.y_axis, local.rot.z_axis);
-                        let rot = if v.length_squared() < 1e-12 {
-                            local.rot
-                        } else if key.ends_with("SecondaryAxis") {
-                            let y = v - x0 * v.dot(x0);
-                            if y.length_squared() < 1e-10 {
-                                local.rot
-                            } else {
-                                let y = y.normalize();
-                                glam::Mat3::from_cols(x0, y, x0.cross(y))
-                            }
+                    "Axis" | "WorldAxis" => {
+                        let axis = if key == "WorldAxis" {
+                            rustudio_core::math::cf32::vector_to_object(&part, v)
                         } else {
-                            let x = v.normalize();
-                            let y = y0 - x * y0.dot(x);
-                            let y = if y.length_squared() < 1e-10 { z0.cross(x) } else { y };
-                            let y = y.normalize();
-                            glam::Mat3::from_cols(x, y, x.cross(y))
+                            v
                         };
-                        Xform { pos: local.pos, rot }
+                        rustudio_core::math::cf32::with_axis(local, axis)
                     }
-                    _ => Xform::from_orientation_deg(local.pos, v),
-                }
-            }
+                    "SecondaryAxis" | "WorldSecondaryAxis" => {
+                        let sec = if key == "WorldSecondaryAxis" {
+                            rustudio_core::math::cf32::vector_to_object(&part, v)
+                        } else {
+                            v
+                        };
+                        rustudio_core::math::cf32::with_secondary_axis(local, sec)
+                    }
+                    _ => rustudio_core::math::cf32::stored_attachment(
+                        local,
+                        Xform::from_orientation_deg(local.pos, v),
+                    ),
         };
         return store_attachment_cframe(lua, r, key, new_local);
     }
@@ -7681,7 +7810,7 @@ fn check_attribute_name(n: &str) -> mlua::Result<()> {
     }
     if n.len() > mech::ATTRIBUTE_NAME_MAX {
         return Err(rt_err(format!(
-            "Attribute name exceeds {} character limit",
+            "Attribute name exceeds {} character limit (\"{n}\")",
             mech::ATTRIBUTE_NAME_MAX
         )));
     }
@@ -8148,6 +8277,18 @@ fn call_method_routed(
             }
             // clone_within leaves the copy unparented, like Instance:Clone().
             let r = world(lua)?.dm().dom.clone_within(this);
+            {
+                let mut w = world(lua)?;
+                if !w.raw_names.is_empty() {
+                    let orig_refs: Vec<Ref> = w.d().dom.descendants_of(this).map(|i| i.referent()).collect();
+                    let copy_refs: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+                    for (o, c) in orig_refs.into_iter().zip(copy_refs) {
+                        if let Some(raw) = w.raw_names.get(&o).cloned() {
+                            w.raw_names.insert(c, raw);
+                        }
+                    }
+                }
+            }
             // Descendants with Archivable = false aren't copied (Roblox):
             // prune them BEFORE recording stitch keys so indices stay 1:1.
             {
@@ -8198,15 +8339,15 @@ fn call_method_routed(
         }
         "GetFullName" => {
             // (game:GetFullName() is its Name: "Place1" in Studio's edit DataModel.)
-            let s = {
+            let bytes = {
                 let w = world(lua)?;
                 if this == w.d().dom.root_ref() {
-                    w.d().dom.root().name.clone()
+                    w.name_bytes(this, w.d().dom.root().name.as_bytes()).to_vec()
                 } else {
-                    w.full_name(this)
+                    w.full_name_bytes(this)
                 }
             };
-            one(Value::String(lua.create_string(&s)?))
+            one(Value::String(lua.create_string(&bytes)?))
         }
         "GetAttribute" => {
             let n = arg_str_lua(lua, &args, 1)?;
@@ -8627,6 +8768,7 @@ local req_parent = {}
 local asset_modules, asset_loading = {}, {}
 local NIL_RESULT = newproxy(false) -- a module that returned nil, cached
 local FAILED = newproxy(false) -- a module whose code raised
+local BAD_RET = newproxy(false) -- a module that did not return exactly one value
 -- Require by string (Luau's require-by-string, as Studio's own messages
 -- read): "./X" is a sibling of the requiring script, "../X" one level up,
 -- "@self/X" its child, "@game/Service/X" from the DataModel (estimated); ".." inside a
@@ -8745,6 +8887,7 @@ local function require_impl(m, script)
     end
     local v = loaded[m]
     if v == FAILED then error("Requested module experienced an error while loading", 0) end
+    if v == BAD_RET then error("Module code did not return exactly one value", 0) end
     if v ~= nil then return (if v == NIL_RESULT then nil else v) end
     if loading[m] then
         -- Another script is still loading it (the module yielded): wait for
@@ -8762,10 +8905,16 @@ local function require_impl(m, script)
         end
         while loading[m] do task.wait() end
         v = loaded[m]
+        if v == BAD_RET then error("Module code did not return exactly one value", 0) end
         if v ~= nil and v ~= FAILED then return (if v == NIL_RESULT then nil else v) end
         error("Requested module experienced an error while loading", 0)
     end
-    local f = rs_load_module(m, vm)
+    local ok_load, f = pcall(rs_load_module, m, vm)
+    if not ok_load then
+        loaded[m] = FAILED
+        rs_output("syntax_error", tostring(f))
+        error("Requested module experienced an error while loading", 0)
+    end
     local done, ok, ret_n, ret_val, mod_tb = false, false, 0, nil, nil
     local loader
     loader = rs_module_thread(m, function()
@@ -8784,6 +8933,8 @@ local function require_impl(m, script)
         elseif ret_n == 2 then
             -- One value, which may be nil (a types-only module ends `return nil`).
             loaded[m] = if ret_val == nil then NIL_RESULT else ret_val
+        else
+            loaded[m] = BAD_RET
         end
         done = true
         loading[m] = nil
@@ -10302,7 +10453,16 @@ impl Runtime {
                 Ok(())
             })?;
         let rs_output = lua.create_function(
-            |lua, (kind, msg, src, line): (String, String, Option<String>, Option<i64>)| {
+            |lua, (kind, msg_raw, src, line): (String, mlua::LuaString, Option<String>, Option<i64>)| {
+                let msg = lua_text(&msg_raw);
+                if kind == "syntax_error" {
+                    let first = msg.lines().next().unwrap_or(&msg);
+                    let clean = first.strip_prefix("syntax error: ").unwrap_or(first).to_string();
+                    if let Some(mut w) = lua.app_data_mut::<World>() {
+                        w.output.push((Level::Error, clean));
+                    }
+                    return Ok(());
+                }
                 if kind == "module_error" {
                     let tb = src.unwrap_or_default();
                     let mut frames = Vec::new();
@@ -10457,6 +10617,7 @@ impl Runtime {
             let th = domains::assets_cloud::scene::create_thread(lua, f)?;
             security::set(&th, ident);
             security::set_script(lua, &th, Some(m.0));
+            crate::globals_parity::forget_memory_category(th.state() as usize);
             Ok(th)
         })?;
         let rs_push_ctx = lua.create_function(|lua, (ident, owner): (u8, u32)| {
@@ -11644,8 +11805,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             })
         })?;
         if let Ok(os) = g.get::<Table>("os") {
+            os.set_readonly(false);
             os.set("clock", clock)?;
-            // --fixed-dt: os.time() (no table) and os.date(fmt) (no time)
             // on the simulated clock.
             if rustudio_core::sim_clock::on() {
                 let date: Function = os.get("date")?;
@@ -11666,6 +11827,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
         }
         crate::globals_parity::sync(lua)?;
+        for lib in [
+            "string", "table", "math", "bit32", "buffer", "vector", "coroutine",
+            "utf8", "os", "debug", "task", "Instance", "SharedTable",
+        ] {
+            if let Ok(t) = g.raw_get::<Table>(lib) {
+                t.set_readonly(true);
+            }
+        }
         Ok(())
     }
 
@@ -12876,7 +13045,18 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
             let mut cur = root;
             let mut found = !path.is_empty();
             for name in path.split('.') {
-                match d.find_child(cur, name) {
+                let next = d
+                    .dom
+                    .get_by_ref(cur)
+                    .and_then(|parent| {
+                        parent
+                            .children()
+                            .iter()
+                            .copied()
+                            .find(|&c| d.dom.get_by_ref(c).is_some_and(|ch| ch.name == name))
+                    })
+                    .or_else(|| d.find_child(cur, name));
+                match next {
                     Some(c) => cur = c,
                     None => {
                         found = false;
@@ -13391,16 +13571,55 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     if defer {
         lua.enable_jit(false);
     }
+    // Weak-value per-VM chunk-sharing cache (matches Studio: identical module
+    // source text keeps the first live compiled chunk's name until GC frees it).
+    let chunk_protos: Option<Table> = match vm {
+        Some(vmt) => match vmt.raw_get::<Value>("__chunk_protos") {
+            Ok(Value::Table(t)) => Some(t),
+            _ => {
+                let t = lua.create_table()?;
+                let mt = lua.create_table()?;
+                mt.raw_set("__mode", "v")?;
+                let _ = t.set_metatable(Some(mt));
+                let _ = vmt.raw_set("__chunk_protos", t.clone());
+                Some(t)
+            }
+        },
+        None => match lua.named_registry_value::<Table>("rs_chunk_protos") {
+            Ok(t) => Some(t),
+            Err(_) => {
+                let t = lua.create_table()?;
+                let mt = lua.create_table()?;
+                mt.raw_set("__mode", "v")?;
+                let _ = t.set_metatable(Some(mt));
+                let _ = lua.set_named_registry_value("rs_chunk_protos", t.clone());
+                Some(t)
+            }
+        },
+    };
+    let shared_chunk_name = chunk_protos.as_ref().and_then(|t| {
+        t.raw_get::<Value>(source.as_str()).ok().and_then(|v| match v {
+            Value::Function(prev) => prev.info().short_src,
+            _ => None,
+        })
+    });
+    let chunk_label = match &shared_chunk_name {
+        Some(prev_name) => place_chunk_name(prev_name),
+        None => place_chunk_name(&name),
+    };
     let f = match cached {
         Some(b) => lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)
-            .set_name(place_chunk_name(&name))
+            .set_name(chunk_label)
             .set_environment(env)
             .into_function(),
-        None => lua.load(source)
-            .set_name(place_chunk_name(&name))
+        None => lua.load(&source)
+            .set_name(chunk_label)
             .set_environment(env)
             .into_function(),
     };
+    if let (Ok(func), None, Some(t)) = (&f, &shared_chunk_name, &chunk_protos) {
+        let _ = t.raw_set(source.as_str(), func.clone());
+    }
     if defer {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         lua.enable_jit(true);
@@ -13414,6 +13633,70 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     })();
     domains::assets_cloud::scene::restore(lua,memory_category)?;
     result
+}
+
+/// `debug.loadmodule(module)`: compiles a ModuleScript into a fresh chunk with
+/// its own sandboxed environment and returns `(fn, nil, cleanup)` (or `(nil, err)`
+/// on compile failure). Disabled at game-script identity (matching Studio when
+/// `FFlagEnableLoadModule` is off); enabled at elevated identities (`>= COMMAND`).
+pub(crate) fn load_module_for_debug(lua: &Lua, args: Variadic<Value>) -> mlua::Result<MultiValue> {
+    if security::current(lua) == security::GAME {
+        return Err(rt_err("debug.loadmodule is not enabled."));
+    }
+    if args.len() != 1 {
+        return Err(rt_err("Attempted to call loadmodule with invalid argument(s)."));
+    }
+    let Some(r) = opt_inst(&args[0]) else {
+        return Err(rt_err("Attempted to call loadmodule with invalid argument(s)."));
+    };
+    let (is_mod, source, name) = {
+        let w = world(lua)?;
+        let Some(i) = w.d().dom.get_by_ref(r) else {
+            return Err(rt_err("Attempted to call loadmodule with invalid argument(s)."));
+        };
+        if i.class.as_str() != "ModuleScript" {
+            (false, String::new(), String::new())
+        } else {
+            let src = match w.d().prop(r, "Source") {
+                Some(Variant::String(s)) => s,
+                _ => String::new(),
+            };
+            (true, src, w.full_name(r).replace('\0', ""))
+        }
+    };
+    if !is_mod {
+        return Err(rt_err("Attempted to call loadmodule with invalid argument(s)."));
+    }
+    let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, r)?), None)?;
+    domains::script_env(lua, r, &env)?;
+    match lua
+        .load(source)
+        .set_name(place_chunk_name(&name))
+        .set_environment(env)
+        .into_function()
+    {
+        Ok(f) => {
+            let cleanup = lua.create_function(|_, ()| Ok(()))?;
+            Ok(MultiValue::from_iter([
+                Value::Function(f),
+                Value::Nil,
+                Value::Function(cleanup),
+            ]))
+        }
+        Err(e) => {
+            let msg = match &e {
+                mlua::Error::SyntaxError { message, .. } => {
+                    let m = message.strip_prefix("syntax error: ").unwrap_or(message);
+                    m.strip_prefix("[string \"").map_or_else(|| m.to_string(), |_| m.to_string())
+                }
+                other => other.to_string(),
+            };
+            Ok(MultiValue::from_iter([
+                Value::Nil,
+                Value::String(lua.create_string(&msg)?),
+            ]))
+        }
+    }
 }
 
 /// Starts the CoreScript `name` of Studio's data model patch

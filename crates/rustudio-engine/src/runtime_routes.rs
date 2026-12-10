@@ -603,6 +603,10 @@ unsafe fn push_fv(
                 ffi::lua_pushlstring(l, t.as_ptr() as *const _, t.len());
                 Ok(true)
             }
+            Fv::Bytes(b) => {
+                ffi::lua_pushlstring(l, b.as_ptr() as *const _, b.len());
+                Ok(true)
+            }
             Fv::Static(t) => {
                 ffi::lua_pushlstring(l, t.as_ptr() as *const _, t.len());
                 Ok(true)
@@ -970,7 +974,8 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
                     }
                     match rt.special {
                         Special::Name => {
-                            ffi::lua_pushlstring(l, i.name.as_ptr() as *const _, i.name.len());
+                            let bytes = w.name_bytes(r, i.name.as_bytes());
+                            ffi::lua_pushlstring(l, bytes.as_ptr() as *const _, bytes.len());
                             Some(())
                         }
                         Special::ClassName => {
@@ -1163,7 +1168,8 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                             return false;
                         }
                         let Some(inst) = w.d().dom.get_by_ref(r) else { return false };
-                        if inst.name.as_bytes() == bytes {
+                        let capped = &bytes[..bytes.len().min(100)];
+                        if w.name_bytes(r, inst.name.as_bytes()) == capped {
                             return true;
                         }
                         if w.listening.contains(&r)
@@ -1180,10 +1186,13 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if has_child_index {
                             return false;
                         }
-                        let text = match std::str::from_utf8(bytes) {
+                        let text = match std::str::from_utf8(capped) {
                             Ok(t) => t,
                             Err(_) => return false,
                         };
+                        if !w.raw_names.is_empty() {
+                            w.raw_names.remove(&r);
+                        }
                         if let Some(inst_mut) = w.dm().dom.get_by_ref_mut(r) {
                             inst_mut.name.clear();
                             inst_mut.name.push_str(text);

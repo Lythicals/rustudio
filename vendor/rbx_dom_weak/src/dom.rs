@@ -1270,11 +1270,16 @@ mod test {
     }
 }
 
-/// rustudio: removes `referent` from a child list, searching from the end
-/// (the newest children are the ones most often moved again) and shifting
-/// only what follows it, instead of `retain`'s full pass.
+/// rustudio: removes `referent` from a child list matching Roblox's container
+/// behavior: when the parent has more than 20 children, swap-remove puts the
+/// last child into the removed slot; at 20 or fewer children, shift-remove
+/// preserves order (measured in Studio 0.747; adapted from roblox-engine-emulator).
 fn remove_child(children: &mut Vec<Ref>, referent: Ref) {
     if let Some(i) = children.iter().rposition(|&child| child == referent) {
-        children.remove(i);
+        if children.len() > 20 {
+            children.swap_remove(i);
+        } else {
+            children.remove(i);
+        }
     }
 }

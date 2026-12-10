@@ -51,6 +51,53 @@ pub fn current_thread_env(lua: &Lua) -> Option<Table> {
     }
 }
 
+thread_local! {
+    static MEM_CAT_NONEMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MEM_CATS: std::cell::RefCell<rustc_hash::FxHashMap<usize, String>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+#[inline]
+pub(crate) fn set_memory_category(thread_ptr: usize, tag: String) -> Option<String> {
+    MEM_CAT_NONEMPTY.with(|f| f.set(true));
+    MEM_CATS.with(|m| m.borrow_mut().insert(thread_ptr, tag))
+}
+
+#[inline]
+pub(crate) fn get_memory_category(thread_ptr: usize) -> Option<String> {
+    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+        return None;
+    }
+    MEM_CATS.with(|m| m.borrow().get(&thread_ptr).cloned())
+}
+
+#[inline]
+pub(crate) fn inherit_memory_category(parent_ptr: usize, child_ptr: usize) {
+    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+        return;
+    }
+    MEM_CATS.with(|m| {
+        let mut map = m.borrow_mut();
+        if let Some(tag) = map.get(&parent_ptr).cloned() {
+            map.insert(child_ptr, tag);
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn forget_memory_category(thread_ptr: usize) {
+    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+        return;
+    }
+    MEM_CATS.with(|m| {
+        let mut map = m.borrow_mut();
+        map.remove(&thread_ptr);
+        if map.is_empty() {
+            MEM_CAT_NONEMPTY.with(|f| f.set(false));
+        }
+    });
+}
+
 /// Zero-overhead raw-state version of `current_thread_env`: returns `None` when
 /// the thread has no custom `setfenv(0, ...)` table OR when that table is already
 /// `rawequal` to the handler function's own environment at `fn_idx` (in which case
@@ -417,26 +464,42 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
 
     // Studio's debug and utf8 extras.
     let debug: Table = g.raw_get("debug")?;
-    for n in ["dumpcodesize", "dumpheap", "dumprefs", "loadmodule", "tracerefs"] {
+    for n in ["dumpcodesize", "dumpheap", "dumprefs", "tracerefs"] {
         if debug.raw_get::<Value>(n)?.is_nil() {
             debug.raw_set(n, named_c(lua, n, noop)?)?;
         }
     }
-    let category = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-    let c1 = category.clone();
-    let setmem = lua.create_function(move |_, tag: String| Ok(std::mem::replace(&mut *c1.borrow_mut(), tag)))?;
+    let loadmodule = lua.create_function(crate::runtime::load_module_for_debug)?;
+    debug.raw_set("loadmodule", crate::cmeta::wrap_named(lua, "loadmodule", loadmodule)?)?;
+    let default_cat = |lua: &Lua| -> String {
+        let st = lua.exec_raw_lua(|raw| raw.state());
+        let Some(owner) = (unsafe { crate::runtime::security::script_of_state(lua, st) }) else {
+            return String::new();
+        };
+        lua.app_data_ref::<crate::runtime::World>()
+            .and_then(|w| w.doc.as_ref().and_then(|d| d.dom.get_by_ref(owner)).map(|i| i.name.clone()))
+            .unwrap_or_default()
+    };
+    let setmem = lua.create_function(move |lua, tag: String| {
+        let k = lua.exec_raw_lua(|raw| raw.state() as usize);
+        let prev = set_memory_category(k, tag).unwrap_or_else(|| default_cat(lua));
+        Ok(prev)
+    })?;
     debug.raw_set("setmemorycategory", crate::cmeta::wrap_named(lua, "setmemorycategory", setmem)?)?;
-    let c2 = category.clone();
     debug.raw_set(
         "resetmemorycategory",
-        lua.create_function(move |_, ()| {
-            c2.borrow_mut().clear();
+        lua.create_function(|lua, ()| {
+            let k = lua.exec_raw_lua(|raw| raw.state() as usize);
+            forget_memory_category(k);
             Ok(())
         })?,
     )?;
     debug.raw_set(
         "getmemorycategory",
-        lua.create_function(move |_, ()| Ok(category.borrow().clone()))?,
+        lua.create_function(move |lua, ()| {
+            let k = lua.exec_raw_lua(|raw| raw.state() as usize);
+            Ok(get_memory_category(k).unwrap_or_else(|| default_cat(lua)))
+        })?,
     )?;
     let utf8: Table = g.raw_get("utf8")?;
     let graphemes = lua.create_function(|lua, (s, i, j): (mlua::LuaString, Option<i64>, Option<i64>)| {
