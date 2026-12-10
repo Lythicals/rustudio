@@ -144,6 +144,26 @@ impl AppData {
         }
     }
 
+    /// rustudio: scoped immutable access skipping `Ref::filter_map`, `Any::downcast_ref` vtable,
+    /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`.
+    #[inline]
+    pub(crate) fn try_with_ref<T: 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let slot = self.slot::<T>()?;
+        let guard = slot.try_borrow().ok()?;
+        let ptr = (&**guard) as *const _ as *const T;
+        Some(f(unsafe { &*ptr }))
+    }
+
+    /// rustudio: scoped mutable access skipping `RefMut::filter_map`, `Any::downcast_mut` vtable,
+    /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`.
+    #[inline]
+    pub(crate) fn try_with_mut<T: 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let slot = self.slot::<T>()?;
+        let mut guard = slot.try_borrow_mut().ok()?;
+        let ptr = (&mut **guard) as *mut _ as *mut T;
+        Some(f(unsafe { &mut *ptr }))
+    }
+
     #[track_caller]
     pub(crate) fn remove<T: 'static>(&self) -> Option<T> {
         if self.borrow.get() != 0 {

@@ -702,6 +702,13 @@ pub trait UserData: Sized {
         Self::add_fields(registry);
         Self::add_methods(registry);
     }
+
+    /// rustudio: optional Luau userdata tag (64..128) for inline Copy storage
+    /// (no heap cell, no destructor, metatable attached by tag).
+    #[cfg(feature = "luau")]
+    fn inline_tag() -> Option<std::os::raw::c_int> {
+        None
+    }
 }
 
 /// Handle to an internal Lua userdata for any type that implements [`UserData`].
@@ -758,6 +765,20 @@ impl AnyUserData {
     /// This method is the only way to borrow scoped userdata (created inside [`Lua::scope`]).
     pub fn borrow_scoped<T: 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Result<R> {
         let lua = self.0.lua.lock();
+        #[cfg(feature = "luau")]
+        unsafe {
+            let ref_thread = lua.ref_thread();
+            let tag = ffi::lua_userdatatag(ref_thread, self.0.index);
+            if (64..128).contains(&tag) {
+                if (*lua.extra.get()).inline_tag_types[tag as usize] == Some(TypeId::of::<T>()) {
+                    let p = ffi::lua_touserdatatagged(ref_thread, self.0.index, tag) as *const T;
+                    if !p.is_null() {
+                        return Ok(f(&*p));
+                    }
+                }
+                return Err(Error::UserDataTypeMismatch);
+            }
+        }
         let type_id = lua.get_userdata_ref_type_id(&self.0)?;
         let type_hints = TypeIdHints::new::<T>();
         unsafe { borrow_userdata_scoped(lua.ref_thread(), self.0.index, type_id, type_hints, f) }

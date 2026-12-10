@@ -400,20 +400,106 @@ unsafe fn native_get(l: *mut ffi::lua_State, meta: &TypeMeta) -> Option<c_int> {
                 let p = ffi::lua_tovector(l, 1);
                 Some(f(glam::Vec3::new(*p, *p.add(1), *p.add(2))).push(l))
             }
-            "Color3" | "Vector2" if dt_fast() => {
-                let i = match (meta.name, key) {
-                    ("Color3", "R" | "r") | ("Vector2", "X" | "x") => 0,
-                    ("Color3", "G" | "g") | ("Vector2", "Y" | "y") => 1,
-                    ("Color3", "B" | "b") => 2,
+            "Color3" if dt_fast() => {
+                let i = match key {
+                    "R" | "r" => 0,
+                    "G" | "g" => 1,
+                    "B" | "b" => 2,
                     _ => return None,
                 };
-                let lua = Lua::get_or_init_from_ptr(l);
-                let v = if meta.name == "Color3" {
-                    lua.peek_userdata_copy::<crate::ltypes::LColor3>(l, 1)?.0[i]
-                } else {
-                    lua.peek_userdata_copy::<crate::ltypes::LVector2>(l, 1)?.0[i]
-                };
-                Some(Pushed::Num(v as f64).push(l))
+                let c = crate::ltypes::color3_at(l, 1)?;
+                Some(Pushed::Num(c.0[i] as f64).push(l))
+            }
+            "Vector2" if dt_fast() => {
+                let v = crate::ltypes::vector2_at(l, 1)?.0;
+                match key {
+                    "X" | "x" => Some(Pushed::Num(v.x as f64).push(l)),
+                    "Y" | "y" => Some(Pushed::Num(v.y as f64).push(l)),
+                    "Magnitude" | "magnitude" => Some(Pushed::Num(v.length() as f64).push(l)),
+                    "Unit" | "unit" => {
+                        let u = if v == glam::Vec2::ZERO { glam::Vec2::splat(f32::NAN) } else { v / v.length() };
+                        ffi::luaL_checkstack(l, 1, std::ptr::null());
+                        crate::ltypes::vector2_push(l, crate::ltypes::LVector2(u));
+                        Some(1)
+                    }
+                    _ => None,
+                }
+            }
+            "UDim" if dt_fast() => {
+                let u = crate::ltypes::udim_at(l, 1)?;
+                match key {
+                    "Scale" => Some(Pushed::Num(u.scale as f64).push(l)),
+                    "Offset" => Some(Pushed::Num(u.offset as f64).push(l)),
+                    _ => None,
+                }
+            }
+            "UDim2" if dt_fast() => {
+                let u = crate::ltypes::udim2_at(l, 1)?;
+                match key {
+                    "X" | "Width" => {
+                        ffi::luaL_checkstack(l, 1, std::ptr::null());
+                        crate::ltypes::udim_push(l, u.x);
+                        Some(1)
+                    }
+                    "Y" | "Height" => {
+                        ffi::luaL_checkstack(l, 1, std::ptr::null());
+                        crate::ltypes::udim_push(l, u.y);
+                        Some(1)
+                    }
+                    _ => None,
+                }
+            }
+            "Rect" if dt_fast() => {
+                let rc = crate::ltypes::rect_at(l, 1)?;
+                match key {
+                    "Min" => {
+                        ffi::luaL_checkstack(l, 1, std::ptr::null());
+                        crate::ltypes::vector2_push(l, crate::ltypes::LVector2(rc.min));
+                        Some(1)
+                    }
+                    "Max" => {
+                        ffi::luaL_checkstack(l, 1, std::ptr::null());
+                        crate::ltypes::vector2_push(l, crate::ltypes::LVector2(rc.max));
+                        Some(1)
+                    }
+                    "Width" => Some(Pushed::Num((rc.max.x - rc.min.x) as f64).push(l)),
+                    "Height" => Some(Pushed::Num((rc.max.y - rc.min.y) as f64).push(l)),
+                    _ => None,
+                }
+            }
+            "NumberRange" if dt_fast() => {
+                let nr = crate::ltypes::numberrange_at(l, 1)?;
+                match key {
+                    "Min" => Some(Pushed::Num(nr.min as f64).push(l)),
+                    "Max" => Some(Pushed::Num(nr.max as f64).push(l)),
+                    _ => None,
+                }
+            }
+            "BrickColor" if dt_fast() => {
+                let b = crate::ltypes::brickcolor_at(l, 1)?.0;
+                match key {
+                    "Number" => Some(Pushed::Num(b as u16 as f64).push(l)),
+                    "Color" => {
+                        let c = b.to_color3uint8();
+                        let unit = 1.0f32 / 255.0;
+                        ffi::luaL_checkstack(l, 1, std::ptr::null());
+                        crate::ltypes::color3_push(l, crate::ltypes::LColor3([
+                            f32::from(c.r) * unit,
+                            f32::from(c.g) * unit,
+                            f32::from(c.b) * unit,
+                        ]));
+                        Some(1)
+                    }
+                    "r" => Some(Pushed::Num((f32::from(b.to_color3uint8().r) * (1.0f32 / 255.0)) as f64).push(l)),
+                    "g" => Some(Pushed::Num((f32::from(b.to_color3uint8().g) * (1.0f32 / 255.0)) as f64).push(l)),
+                    "b" => Some(Pushed::Num((f32::from(b.to_color3uint8().b) * (1.0f32 / 255.0)) as f64).push(l)),
+                    "Name" => {
+                        let s = b.to_string();
+                        ffi::lua_pushlstring(l, s.as_ptr() as *const c_char, s.len());
+                        Some(1)
+                    }
+                    _ => None,
+                }
             }
             "CFrame" => {
                 let f: fn(&rustudio_core::math::Xform) -> Pushed = match key {
@@ -600,13 +686,17 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
         let n = ffi::lua_gettop(l);
         // (The fast path first: it answers only methods the type has, on a
         // CFrame self, without making the name a Lua string to look up.)
-        if meta.name == "CFrame" && DT_FAST.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(r) = cf_method_fast(l, CStr::from_ptr(name).to_bytes(), n) {
-                return r;
-            }
-        }
-        if meta.name == "Vector3" && DT_FAST.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(r) = v3_method_fast(l, CStr::from_ptr(name).to_bytes(), n) {
+        if DT_FAST.load(std::sync::atomic::Ordering::Relaxed) {
+            let mname = CStr::from_ptr(name).to_bytes();
+            let fast = match meta.name {
+                "CFrame" => cf_method_fast(l, mname, n),
+                "Vector3" => v3_method_fast(l, mname, n),
+                "Vector2" => v2_method_fast(l, mname, n),
+                "Color3" => c3_method_fast(l, mname, n),
+                "UDim2" => udim2_method_fast(l, mname, n),
+                _ => None,
+            };
+            if let Some(r) = fast {
                 return r;
             }
         }
@@ -684,6 +774,13 @@ fn ctor_fast_id(ty: &str, f: &str) -> i32 {
         ("UDim2", "fromScale") => 7,
         ("UDim2", "fromOffset") => 8,
         ("Vector2", "new") => 9,
+        ("CFrame", "lookAt") => 10,
+        ("CFrame", "lookAlong") => 11,
+        ("Color3", "fromHSV") => 12,
+        ("UDim", "new") => 13,
+        ("Rect", "new") => 14,
+        ("NumberRange", "new") => 15,
+        ("BrickColor", "new" | "New") => 16,
         _ => 0,
     }
 }
@@ -759,6 +856,31 @@ unsafe fn cf_ctor_fast(l: *mut ffi::lua_State, id: ffi::lua_Integer, n: c_int) -
                     rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::from_euler("YXZ", x, y, z)),
                 })
             }
+            (10, 2) => Some(crate::ltypes::look_at(vec_at(l, 1)?, vec_at(l, 2)?, Vec3::Y)),
+            (10, 3) => Some(crate::ltypes::look_at(vec_at(l, 1)?, vec_at(l, 2)?, vec_at(l, 3)?)),
+            (11, 2) => {
+                let p = vec_at(l, 1)?;
+                let dir = vec_at(l, 2)?;
+                Some(Xform {
+                    pos: p,
+                    rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::look_along(
+                        [dir.x, dir.y, dir.z],
+                        [0.0, 1.0, 0.0],
+                    )),
+                })
+            }
+            (11, 3) => {
+                let p = vec_at(l, 1)?;
+                let dir = vec_at(l, 2)?;
+                let up = vec_at(l, 3)?;
+                Some(Xform {
+                    pos: p,
+                    rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::look_along(
+                        [dir.x, dir.y, dir.z],
+                        [up.x, up.y, up.z],
+                    )),
+                })
+            }
             _ => None,
         }
     }
@@ -787,36 +909,98 @@ unsafe fn cf_op_fast(l: *mut ffi::lua_State, op: ffi::lua_Integer) -> Option<c_i
     }
 }
 
-/// Vector2 `+` / `-` / `*` / `/` (op 4..7) with the implementation's
-/// arithmetic (ltypes LVector2): Vector2 with Vector2, and a number on
-/// either side of `*` or after `/`; None for anything else.
-unsafe fn v2_op_fast(l: *mut ffi::lua_State, op: ffi::lua_Integer) -> Option<c_int> {
-    use crate::ltypes::LVector2;
+/// Inline tagged datatype operators (Vector2 4..=9, UDim 10..=12, UDim2 13..=15).
+/// Zero mlua lock, zero heap allocation; returns None on type mismatch so the
+/// exact Studio error handler runs.
+unsafe fn dt_op_fast(l: *mut ffi::lua_State, op: ffi::lua_Integer) -> Option<c_int> {
+    use crate::ltypes::{
+        udim2_at, udim2_push, udim_at, udim_push, vector2_at, vector2_push, LUDim, LUDim2, LVector2,
+    };
     unsafe {
-        let lua = Lua::get_or_init_from_ptr(l);
-        let v = |i: c_int| lua.peek_userdata_copy::<LVector2>(l, i).map(|v| v.0);
         let k = |i: c_int| (ffi::lua_type(l, i) == ffi::LUA_TNUMBER).then(|| ffi::lua_tonumber(l, i));
-        let out = match op {
-            4 => v(1)? + v(2)?,
-            5 => v(1)? - v(2)?,
-            6 => match (v(1), v(2)) {
-                (Some(a), Some(b)) => a * b,
-                (Some(a), None) => a * k(2)? as f32,
-                (None, Some(b)) => b * k(1)? as f32,
-                _ => return None,
-            },
-            _ => {
-                let a = v(1)?;
-                match v(2) {
-                    Some(b) => a / b,
-                    None => a * (1.0 / k(2)?) as f32,
+        match op {
+            4..=9 => {
+                let v = |i: c_int| vector2_at(l, i).map(|x| x.0);
+                let out = match op {
+                    4 => v(1)? + v(2)?,
+                    5 => v(1)? - v(2)?,
+                    6 => match (v(1), v(2)) {
+                        (Some(a), Some(b)) => a * b,
+                        (Some(a), None) => a * k(2)? as f32,
+                        (None, Some(b)) => b * k(1)? as f32,
+                        _ => return None,
+                    },
+                    7 => {
+                        let a = v(1)?;
+                        match v(2) {
+                            Some(b) => a / b,
+                            None => a * (1.0 / k(2)?) as f32,
+                        }
+                    }
+                    8 => {
+                        let a = v(1)?;
+                        match v(2) {
+                            Some(b) => (a / b).floor(),
+                            None => (a / k(2)? as f32).floor(),
+                        }
+                    }
+                    _ => -v(1)?,
+                };
+                if ffi::lua_checkstack(l, 2) == 0 {
+                    return None;
                 }
+                vector2_push(l, LVector2(out));
+                Some(1)
             }
-        };
-        if ffi::lua_checkstack(l, 3) == 0 {
-            return None;
+            10..=12 => {
+                let a = udim_at(l, 1)?;
+                let out = match op {
+                    10 => {
+                        let b = udim_at(l, 2)?;
+                        LUDim { scale: a.scale + b.scale, offset: a.offset + b.offset }
+                    }
+                    11 => {
+                        let b = udim_at(l, 2)?;
+                        LUDim { scale: a.scale - b.scale, offset: a.offset - b.offset }
+                    }
+                    _ => LUDim { scale: -a.scale, offset: a.offset.wrapping_neg() },
+                };
+                if ffi::lua_checkstack(l, 2) == 0 {
+                    return None;
+                }
+                udim_push(l, out);
+                Some(1)
+            }
+            13..=15 => {
+                let a = udim2_at(l, 1)?;
+                let out = match op {
+                    13 => {
+                        let b = udim2_at(l, 2)?;
+                        LUDim2 {
+                            x: LUDim { scale: a.x.scale + b.x.scale, offset: a.x.offset + b.x.offset },
+                            y: LUDim { scale: a.y.scale + b.y.scale, offset: a.y.offset + b.y.offset },
+                        }
+                    }
+                    14 => {
+                        let b = udim2_at(l, 2)?;
+                        LUDim2 {
+                            x: LUDim { scale: a.x.scale - b.x.scale, offset: a.x.offset - b.x.offset },
+                            y: LUDim { scale: a.y.scale - b.y.scale, offset: a.y.offset - b.y.offset },
+                        }
+                    }
+                    _ => LUDim2 {
+                        x: LUDim { scale: -a.x.scale, offset: a.x.offset.wrapping_neg() },
+                        y: LUDim { scale: -a.y.scale, offset: a.y.offset.wrapping_neg() },
+                    },
+                };
+                if ffi::lua_checkstack(l, 2) == 0 {
+                    return None;
+                }
+                udim2_push(l, out);
+                Some(1)
+            }
+            _ => None,
         }
-        matches!(lua.push_userdata_unref(l, LVector2(out)), Ok(true)).then_some(1)
     }
 }
 
@@ -977,6 +1161,125 @@ unsafe fn v3_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
     }
 }
 
+/// `v2:Method(...)` fast C namecall path for Vector2 methods.
+unsafe fn v2_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Option<c_int> {
+    use crate::ltypes::{vector2_at, vector2_push, LVector2};
+    unsafe {
+        let a = vector2_at(l, 1)?.0;
+        let v2_out = |v: glam::Vec2| {
+            if ffi::lua_checkstack(l, 2) == 0 {
+                return None;
+            }
+            vector2_push(l, LVector2(v));
+            Some(1)
+        };
+        let num_out = |x: f64| {
+            ffi::lua_pushnumber(l, x);
+            Some(1)
+        };
+        match (name, n) {
+            (b"Dot", 2) => num_out(a.dot(vector2_at(l, 2)?.0) as f64),
+            (b"Cross", 2) => num_out(a.perp_dot(vector2_at(l, 2)?.0) as f64),
+            (b"Lerp" | b"lerp", 3) => v2_out(a.lerp(vector2_at(l, 2)?.0, num_at(l, 3)?)),
+            (b"Abs", 1) => v2_out(a.abs()),
+            (b"Ceil", 1) => v2_out(a.ceil()),
+            (b"Floor", 1) => v2_out(a.floor()),
+            (b"Sign", 1) => {
+                let sg = |x: f32| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 };
+                v2_out(glam::Vec2::new(sg(a.x), sg(a.y)))
+            }
+            (b"Min", 2) => v2_out(a.min(vector2_at(l, 2)?.0)),
+            (b"Max", 2) => v2_out(a.max(vector2_at(l, 2)?.0)),
+            (b"Angle", 2) => num_out((a.angle_to(vector2_at(l, 2)?.0) as f64).abs()),
+            (b"Angle", 3) => {
+                let signed = match ffi::lua_type(l, 3) {
+                    ffi::LUA_TBOOLEAN => ffi::lua_toboolean(l, 3) != 0,
+                    ffi::LUA_TNIL => false,
+                    _ => return None,
+                };
+                let ang = a.angle_to(vector2_at(l, 2)?.0) as f64;
+                num_out(if signed { ang } else { ang.abs() })
+            }
+            (b"FuzzyEq", 2) => {
+                ffi::lua_pushboolean(l, ((a - vector2_at(l, 2)?.0).abs().max_element() <= 1e-5) as c_int);
+                Some(1)
+            }
+            (b"FuzzyEq", 3) => {
+                let eps = num_at(l, 3)?;
+                ffi::lua_pushboolean(l, ((a - vector2_at(l, 2)?.0).abs().max_element() <= eps) as c_int);
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `c3:Method(...)` fast C namecall path for Color3 methods.
+unsafe fn c3_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Option<c_int> {
+    use crate::ltypes::{color3_at, color3_push, rgb_to_hsv, LColor3};
+    unsafe {
+        let a = color3_at(l, 1)?.0;
+        match (name, n) {
+            (b"Lerp" | b"lerp", 3) => {
+                let goal = color3_at(l, 2)?.0;
+                let alpha = num_at(l, 3)?;
+                if ffi::lua_checkstack(l, 2) == 0 {
+                    return None;
+                }
+                color3_push(l, LColor3([0, 1, 2].map(|i| a[i] + (goal[i] - a[i]) * alpha)));
+                Some(1)
+            }
+            (b"ToHSV", 1) => {
+                let (h, s, v) = rgb_to_hsv(a);
+                ffi::luaL_checkstack(l, 3, std::ptr::null());
+                ffi::lua_pushnumber(l, h as f64);
+                ffi::lua_pushnumber(l, s as f64);
+                ffi::lua_pushnumber(l, v as f64);
+                Some(3)
+            }
+            (b"ToHex", 1) => {
+                if !a.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut buf = [0u8; 6];
+                for i in 0..3 {
+                    let byte = (a[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    buf[i * 2] = HEX[(byte >> 4) as usize];
+                    buf[i * 2 + 1] = HEX[(byte & 0xf) as usize];
+                }
+                ffi::lua_pushlstring(l, buf.as_ptr() as *const c_char, 6);
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `u2:Method(...)` fast C namecall path for UDim2 methods.
+unsafe fn udim2_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Option<c_int> {
+    use crate::ltypes::{udim2_at, udim2_push, LUDim, LUDim2};
+    unsafe {
+        let a = udim2_at(l, 1)?;
+        match (name, n) {
+            (b"Lerp" | b"lerp", 3) => {
+                let o = udim2_at(l, 2)?;
+                let t = num_at(l, 3)?;
+                let lerp = |p: LUDim, q: LUDim| LUDim {
+                    scale: p.scale + (q.scale - p.scale) * t,
+                    offset: (p.offset as f32 + (q.offset - p.offset) as f32 * t).round() as i32,
+                };
+                if ffi::lua_checkstack(l, 2) == 0 {
+                    return None;
+                }
+                udim2_push(l, LUDim2 { x: lerp(a.x, o.x), y: lerp(a.y, o.y) });
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+}
+
 // ------------------------------------------------------------ operators
 
 /// An operator. Upvalues: 1 the implementation, 2 errtext, 3 its fast path
@@ -985,8 +1288,8 @@ unsafe extern "C-unwind" fn op_fn(l: *mut ffi::lua_State) -> c_int {
     unsafe {
         let n = ffi::lua_gettop(l);
         let fast = ffi::lua_tointegerx(l, ffi::lua_upvalueindex(3), std::ptr::null_mut());
-        if fast != 0 && n == 2 {
-            let r = if fast >= 4 { v2_op_fast(l, fast) } else { cf_op_fast(l, fast) };
+        if fast != 0 && (n == 2 || (n == 1 && matches!(fast, 9 | 12 | 15))) {
+            let r = if fast >= 4 { dt_op_fast(l, fast) } else { cf_op_fast(l, fast) };
             if let Some(r) = r {
                 return r;
             }
@@ -1227,6 +1530,85 @@ pub fn install_cframe(lua: &Lua) -> mlua::Result<()> {
             ffi::lua_settop(l, 0);
         })?;
     }
+    lua.register_inline_userdata_tag::<crate::ltypes::LCFrame>(crate::ltypes::CFRAME_TAG);
+    Ok(())
+}
+
+/// Installs inline tagged Luau userdata metatables for all hot small value datatypes
+/// (Vector2, Color3, UDim, UDim2, BrickColor, Rect, NumberRange).
+pub fn install_inline_datatypes(lua: &Lua) -> mlua::Result<()> {
+    use crate::ltypes::*;
+    unsafe fn eq_tagged<T: Copy + PartialEq>(l: *mut ffi::lua_State, tag: c_int) -> c_int {
+        unsafe {
+            let a = ffi::lua_touserdatatagged(l, 1, tag) as *const T;
+            let b = ffi::lua_touserdatatagged(l, 2, tag) as *const T;
+            let same = !a.is_null() && !b.is_null() && a.read_unaligned() == b.read_unaligned();
+            ffi::lua_pushboolean(l, same as c_int);
+            1
+        }
+    }
+    unsafe extern "C-unwind" fn eq_v2(l: *mut ffi::lua_State) -> c_int { unsafe { eq_tagged::<LVector2>(l, VECTOR2_TAG) } }
+    unsafe extern "C-unwind" fn eq_c3(l: *mut ffi::lua_State) -> c_int { unsafe { eq_tagged::<LColor3>(l, COLOR3_TAG) } }
+    unsafe extern "C-unwind" fn eq_ud(l: *mut ffi::lua_State) -> c_int { unsafe { eq_tagged::<LUDim>(l, UDIM_TAG) } }
+    unsafe extern "C-unwind" fn eq_u2(l: *mut ffi::lua_State) -> c_int { unsafe { eq_tagged::<LUDim2>(l, UDIM2_TAG) } }
+    unsafe extern "C-unwind" fn eq_bc(l: *mut ffi::lua_State) -> c_int { unsafe { eq_tagged::<LBrickColor>(l, BRICKCOLOR_TAG) } }
+    unsafe extern "C-unwind" fn eq_rc(l: *mut ffi::lua_State) -> c_int { unsafe { eq_tagged::<LRect>(l, RECT_TAG) } }
+    unsafe extern "C-unwind" fn eq_nr(l: *mut ffi::lua_State) -> c_int { unsafe { eq_tagged::<LNumberRange>(l, NUMBERRANGE_TAG) } }
+
+    fn install_one<T: mlua::UserData + mlua::FromLua + Copy + 'static>(
+        lua: &Lua,
+        tag: c_int,
+        name: &'static str,
+        eq: unsafe extern "C-unwind" fn(*mut ffi::lua_State) -> c_int,
+    ) -> mlua::Result<()> {
+        let ready = unsafe {
+            lua.exec_raw::<bool>((), |l| {
+                ffi::lua_getuserdatametatable(l, tag);
+                let ok = ffi::lua_type(l, -1) == ffi::LUA_TTABLE;
+                ffi::lua_pop(l, 1);
+                ffi::lua_pushboolean(l, ok as c_int);
+            })?
+        };
+        if ready {
+            lua.register_inline_userdata_tag::<T>(tag);
+            return Ok(());
+        }
+        let mut reg = NativeReg::new(lua, name)?;
+        T::add_fields(&mut reg);
+        T::add_methods(&mut reg);
+        if let Some(e) = reg.err.take() {
+            return Err(e);
+        }
+        let mt = reg.mt.clone();
+        let m = meta(name).unwrap_or_else(|| panic!("dtmeta: missing spec for {name}"));
+        let parts = Parts {
+            getters: Value::Table(reg.getters.clone()),
+            methods: Value::Table(reg.methods.clone()),
+            fallback: Value::Nil,
+        };
+        install_parts(lua, &mt, m, Value::Table(mt.clone()), parts, Value::Nil, Value::Nil)?;
+        let eq_fn = unsafe {
+            lua.exec_raw::<Function>((), |l| ffi::lua_pushcclosurek(l, eq, std::ptr::null(), 0, None))?
+        };
+        mt.raw_set("__eq", eq_fn)?;
+        mt.raw_set("__rs_dtmeta", true)?;
+        unsafe {
+            lua.exec_raw::<()>(&mt, |l| {
+                ffi::lua_setuserdatametatable(l, tag);
+                ffi::lua_settop(l, 0);
+            })?;
+        }
+        lua.register_inline_userdata_tag::<T>(tag);
+        Ok(())
+    }
+
+    install_one::<LVector2>(lua, VECTOR2_TAG, "Vector2", eq_v2)?;
+    install_one::<LColor3>(lua, COLOR3_TAG, "Color3", eq_c3)?;
+    install_one::<LUDim>(lua, UDIM_TAG, "UDim", eq_ud)?;
+    install_one::<LUDim2>(lua, UDIM2_TAG, "UDim2", eq_u2)?;
+    install_one::<LBrickColor>(lua, BRICKCOLOR_TAG, "BrickColor", eq_bc)?;
+    install_one::<LRect>(lua, RECT_TAG, "Rect", eq_rc)?;
+    install_one::<LNumberRange>(lua, NUMBERRANGE_TAG, "NumberRange", eq_nr)?;
     Ok(())
 }
 
@@ -1502,6 +1884,14 @@ fn install_parts(
                 ("Vector2", "__sub") => 5,
                 ("Vector2", "__mul") => 6,
                 ("Vector2", "__div") => 7,
+                ("Vector2", "__idiv") => 8,
+                ("Vector2", "__unm") => 9,
+                ("UDim", "__add") => 10,
+                ("UDim", "__sub") => 11,
+                ("UDim", "__unm") => 12,
+                ("UDim2", "__add") => 13,
+                ("UDim2", "__sub") => 14,
+                ("UDim2", "__unm") => 15,
                 _ => 0,
             };
             let w = unsafe {
@@ -1953,20 +2343,22 @@ unsafe extern "C-unwind" fn ctor_fn(l: *mut ffi::lua_State) -> c_int {
         let n = ffi::lua_gettop(l);
         let fast = ffi::lua_tointegerx(l, ffi::lua_upvalueindex(4), std::ptr::null_mut());
         if fast == 4 {
-            // Color3.new(r, g, b), three plain numbers (a vertex painter
-            // makes one per vertex per frame): no call into the Rust
-            // implementation. Anything else takes the path below.
-            if n == 3 {
-                if let (Some(r), Some(g), Some(b)) = (num_at(l, 1), num_at(l, 2), num_at(l, 3)) {
-                    let lua = Lua::get_or_init_from_ptr(l);
-                    if ffi::lua_checkstack(l, 3) != 0
-                        && matches!(lua.push_userdata_unref(l, crate::ltypes::LColor3([r, g, b])), Ok(true))
-                    {
-                        return 1;
+            // Color3.new(r, g, b): zero mlua lock, zero heap alloc.
+            if n <= 3 && ffi::lua_checkstack(l, 2) != 0 {
+                let mut a = [0f32; 3];
+                let mut ok = true;
+                for i in 0..n {
+                    match num_at(l, i + 1) {
+                        Some(v) => a[i as usize] = v,
+                        None => { ok = false; break; }
                     }
                 }
+                if ok {
+                    crate::ltypes::color3_push(l, crate::ltypes::LColor3(a));
+                    return 1;
+                }
             }
-        } else if (5..=9).contains(&fast) {
+        } else if matches!(fast, 5..=9 | 12..=16) {
             if let Some(r) = small_ctor_fast(l, fast, n) {
                 return r;
             }
@@ -2029,42 +2421,155 @@ unsafe extern "C-unwind" fn ctor_fn(l: *mut ffi::lua_State) -> c_int {
 /// fromOffset), pushed as the mlua userdata the implementation makes;
 /// None for anything else (UDim2.new with two arguments takes two UDims).
 unsafe fn small_ctor_fast(l: *mut ffi::lua_State, id: ffi::lua_Integer, n: c_int) -> Option<c_int> {
-    use crate::ltypes::{LColor3, LUDim, LUDim2, LVector2};
+    use crate::ltypes::{
+        brickcolor_push, color3_push, hsv_to_rgb, numberrange_push, rect_push, udim2_push, udim_at, udim_push,
+        vector2_at, vector2_push, LBrickColor, LColor3, LNumberRange, LRect, LUDim, LUDim2, LVector2,
+    };
     unsafe {
-        let max = match id {
-            5 => 3,
-            6 => 4,
-            _ => 2,
-        };
-        if n > max || (id == 6 && n == 2) || ffi::lua_checkstack(l, 3) == 0 {
+        if ffi::lua_checkstack(l, 2) == 0 {
             return None;
         }
-        let mut a = [0f32; 4];
-        let mut d = [0f64; 2];
-        for i in 0..n {
-            a[i as usize] = num_at(l, i + 1)?;
-            if i < 2 {
-                d[i as usize] = ffi::lua_tonumber(l, i + 1);
+        match id {
+            5 => {
+                // Color3.fromRGB(r?, g?, b?)
+                if n > 3 { return None; }
+                let mut a = [0f32; 3];
+                for i in 0..n { a[i as usize] = num_at(l, i + 1)?; }
+                color3_push(l, LColor3([a[0] / 255.0, a[1] / 255.0, a[2] / 255.0]));
+                Some(1)
             }
+            6 => {
+                // UDim2.new() | UDim2.new(UDim, UDim) | UDim2.new(xs, xo, ys, yo)
+                if n == 2 {
+                    let x = udim_at(l, 1)?;
+                    let y = udim_at(l, 2)?;
+                    udim2_push(l, LUDim2 { x, y });
+                    return Some(1);
+                }
+                if n > 4 { return None; }
+                let mut a = [0f32; 4];
+                for i in 0..n { a[i as usize] = num_at(l, i + 1)?; }
+                udim2_push(
+                    l,
+                    LUDim2 {
+                        x: LUDim { scale: a[0], offset: a[1] as i32 },
+                        y: LUDim { scale: a[2], offset: a[3] as i32 },
+                    },
+                );
+                Some(1)
+            }
+            7 => {
+                // UDim2.fromScale(x?, y?)
+                if n > 2 { return None; }
+                let x = if n >= 1 { num_at(l, 1)? } else { 0.0 };
+                let y = if n >= 2 { num_at(l, 2)? } else { 0.0 };
+                udim2_push(l, LUDim2 { x: LUDim { scale: x, offset: 0 }, y: LUDim { scale: y, offset: 0 } });
+                Some(1)
+            }
+            8 => {
+                // UDim2.fromOffset(x?, y?)
+                if n > 2 { return None; }
+                let x = if n >= 1 {
+                    if ffi::lua_type(l, 1) != ffi::LUA_TNUMBER { return None; }
+                    let v = ffi::lua_tonumber(l, 1);
+                    if !v.is_finite() { return None; }
+                    v as i32
+                } else { 0 };
+                let y = if n >= 2 {
+                    if ffi::lua_type(l, 2) != ffi::LUA_TNUMBER { return None; }
+                    let v = ffi::lua_tonumber(l, 2);
+                    if !v.is_finite() { return None; }
+                    v as i32
+                } else { 0 };
+                udim2_push(l, LUDim2 { x: LUDim { scale: 0.0, offset: x }, y: LUDim { scale: 0.0, offset: y } });
+                Some(1)
+            }
+            9 => {
+                // Vector2.new(x?, y?)
+                if n > 2 { return None; }
+                let x = if n >= 1 { num_at(l, 1)? } else { 0.0 };
+                let y = if n >= 2 { num_at(l, 2)? } else { 0.0 };
+                vector2_push(l, LVector2(glam::Vec2::new(x, y)));
+                Some(1)
+            }
+            12 => {
+                // Color3.fromHSV(h, s, v)
+                if n != 3 { return None; }
+                let (h, s, v) = (num_at(l, 1)?, num_at(l, 2)?, num_at(l, 3)?);
+                color3_push(l, LColor3(hsv_to_rgb(h, s, v)));
+                Some(1)
+            }
+            13 => {
+                // UDim.new(scale?, offset?)
+                if n > 2 { return None; }
+                let scale = if n >= 1 { num_at(l, 1)? } else { 0.0 };
+                let offset = if n >= 2 {
+                    if ffi::lua_type(l, 2) != ffi::LUA_TNUMBER { return None; }
+                    let v = ffi::lua_tonumber(l, 2);
+                    if !v.is_finite() { return None; }
+                    v as i32
+                } else { 0 };
+                udim_push(l, LUDim { scale, offset });
+                Some(1)
+            }
+            14 => {
+                // Rect.new() | Rect.new(Vector2, Vector2) | Rect.new(x0, y0, x1, y1)
+                match n {
+                    0 => {
+                        rect_push(l, LRect { min: glam::Vec2::ZERO, max: glam::Vec2::ZERO });
+                        Some(1)
+                    }
+                    2 => {
+                        let min = vector2_at(l, 1)?.0;
+                        let max = vector2_at(l, 2)?.0;
+                        rect_push(l, LRect { min, max });
+                        Some(1)
+                    }
+                    4 => {
+                        let (x0, y0, x1, y1) = (num_at(l, 1)?, num_at(l, 2)?, num_at(l, 3)?, num_at(l, 4)?);
+                        rect_push(l, LRect { min: glam::Vec2::new(x0, y0), max: glam::Vec2::new(x1, y1) });
+                        Some(1)
+                    }
+                    _ => None,
+                }
+            }
+            15 => {
+                // NumberRange.new(lo, hi?)
+                if n == 1 {
+                    let lo = num_at(l, 1)?;
+                    numberrange_push(l, LNumberRange { min: lo, max: lo });
+                    Some(1)
+                } else if n == 2 {
+                    let lo = num_at(l, 1)?;
+                    let hi = num_at(l, 2)?;
+                    if hi < lo { return None; }
+                    numberrange_push(l, LNumberRange { min: lo, max: hi });
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            16 => {
+                // BrickColor.new() | BrickColor.new(num)
+                use rbx_dom_weak::types::BrickColor;
+                let b = if n == 0 {
+                    BrickColor::from_number(1003).expect("really black")
+                } else if n == 1 && ffi::lua_type(l, 1) == ffi::LUA_TNUMBER {
+                    let t = ffi::lua_tonumber(l, 1).trunc();
+                    if t.is_finite() && (0.0..=f64::from(u16::MAX)).contains(&t) {
+                        BrickColor::from_number(t as u16)
+                            .unwrap_or_else(|| BrickColor::from_number(194).expect("default brick"))
+                    } else {
+                        BrickColor::from_number(194).expect("default brick")
+                    }
+                } else {
+                    return None;
+                };
+                brickcolor_push(l, LBrickColor(b));
+                Some(1)
+            }
+            _ => None,
         }
-        let lua = Lua::get_or_init_from_ptr(l);
-        let pushed = match id {
-            5 => lua.push_userdata_unref(l, LColor3([a[0] / 255.0, a[1] / 255.0, a[2] / 255.0])),
-            6 => lua.push_userdata_unref(
-                l,
-                LUDim2 { x: LUDim { scale: a[0], offset: a[1] as i32 }, y: LUDim { scale: a[2], offset: a[3] as i32 } },
-            ),
-            7 => lua.push_userdata_unref(
-                l,
-                LUDim2 { x: LUDim { scale: a[0], offset: 0 }, y: LUDim { scale: a[1], offset: 0 } },
-            ),
-            8 => lua.push_userdata_unref(
-                l,
-                LUDim2 { x: LUDim { scale: 0.0, offset: d[0] as i32 }, y: LUDim { scale: 0.0, offset: d[1] as i32 } },
-            ),
-            _ => lua.push_userdata_unref(l, LVector2(glam::Vec2::new(a[0], a[1]))),
-        };
-        matches!(pushed, Ok(true)).then_some(1)
     }
 }
 

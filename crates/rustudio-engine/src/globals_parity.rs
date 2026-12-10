@@ -51,6 +51,47 @@ pub fn current_thread_env(lua: &Lua) -> Option<Table> {
     }
 }
 
+/// Zero-overhead raw-state version of `current_thread_env`: returns `None` when
+/// the thread has no custom `setfenv(0, ...)` table OR when that table is already
+/// `rawequal` to the handler function's own environment at `fn_idx` (in which case
+/// Luau's `threadenv()` naturally returns that exact env from the handler's frame
+/// without touching `rs_thread_envs` or holding a `Table` registry ref).
+#[inline]
+pub(crate) unsafe fn current_thread_env_at(
+    lua: &Lua,
+    l: *mut ffi::lua_State,
+    fn_idx: std::ffi::c_int,
+) -> Option<Table> {
+    unsafe {
+        if ffi::lua_checkstack(l, 2) == 0 || lua_rsthreadenv(l) == 0 {
+            return None;
+        }
+        ffi::lua_getfenv(l, fn_idx);
+        if ffi::lua_rawequal(l, -1, -2) != 0 {
+            ffi::lua_pop(l, 2);
+            return None;
+        }
+        ffi::lua_pop(l, 1);
+        let v = lua.exec_raw_lua(|raw| {
+            let cur = raw.state();
+            if cur == l {
+                let val = raw.rs_stack_value(-1).ok();
+                ffi::lua_pop(l, 1);
+                val
+            } else {
+                ffi::lua_xmove(l, cur, 1);
+                let val = raw.rs_stack_value(-1).ok();
+                ffi::lua_pop(cur, 1);
+                val
+            }
+        });
+        match v {
+            Some(Value::Table(t)) => Some(t),
+            _ => None,
+        }
+    }
+}
+
 /// Records (or clears) the Roblox-visible `getfenv(0)` environment for `th`
 /// in registry `"rs_thread_envs"` (checked by `lbaselib.cpp:threadenv`).
 pub fn set_thread_env(lua: &Lua, th: &Thread, env: Option<&Table>) {

@@ -311,17 +311,165 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     }
 }
 
+/// Pooled reset handler threads keyed by `(f_script, owner, ident)` so repeated
+/// fires (Heartbeat, RenderStepped, BindableEvent, Changed) reuse a thread that
+/// already has the exact memory category, script owner, identity, and clean globals
+/// without `exec_raw` protected calls or per-fire `script_of` lookups.
+#[derive(Default)]
+struct FastHandlerPool(rustc_hash::FxHashMap<(Option<Ref>, Option<Ref>, u8), Vec<Thread>>);
+
+/// Pushes `args` directly onto Luau thread stack `co` (fast primitive C pushes,
+/// zero `MultiValue` / `VecDeque` allocation).
+#[inline]
+unsafe fn push_args_raw(raw: &mlua::state::RawLua, cur: *mut mlua::ffi::lua_State, co: *mut mlua::ffi::lua_State, args: &[Value]) -> std::ffi::c_int {
+    use mlua::ffi;
+    unsafe {
+        let n = args.len() as std::ffi::c_int;
+        if n == 0 {
+            return 0;
+        }
+        ffi::luaL_checkstack(co, n + 2, std::ptr::null());
+        for v in args {
+            match v {
+                Value::Nil => ffi::lua_pushnil(co),
+                Value::Boolean(b) => ffi::lua_pushboolean(co, *b as _),
+                Value::Integer(i) => ffi::lua_pushnumber(co, *i as f64),
+                Value::Number(x) => ffi::lua_pushnumber(co, *x),
+                Value::Vector(vec) => ffi::lua_pushvector(co, vec.x(), vec.y(), vec.z()),
+                other => {
+                    let _ = raw.push_value(other);
+                    ffi::lua_xmove(cur, co, 1);
+                }
+            }
+        }
+        n
+    }
+}
+
+/// Runs one handler `f` on an already-prepared reset thread `th` using direct `ffi::lua_resume`.
+/// Returns `true` if `th` finished cleanly without being exposed and was reset for immediate reuse.
+#[inline]
+fn run_handler_direct(lua: &Lua, th: &Thread, f: &Function, args: &[Value], need_globals: bool) -> bool {
+    use mlua::ffi;
+    let co = th.state();
+    let status = unsafe {
+        lua.exec_raw_lua(|raw| {
+            let cur = raw.state();
+            ffi::luaL_checkstack(cur, 3, std::ptr::null());
+            ffi::luaL_checkstack(co, args.len() as std::ffi::c_int + 4, std::ptr::null());
+            let _ = raw.push(f);
+            ffi::lua_xmove(cur, co, 1);
+            if need_globals {
+                ffi::lua_pushvalue(cur, ffi::LUA_GLOBALSINDEX);
+                ffi::lua_xmove(cur, co, 1);
+                ffi::lua_replace(co, ffi::LUA_GLOBALSINDEX);
+            }
+            let nargs = push_args_raw(raw, cur, co, args);
+            let mut nres: std::ffi::c_int = 0;
+            let st = ffi::lua_resume(co, cur, nargs, &mut nres);
+            if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+                ffi::lua_settop(co, 0);
+            }
+            st
+        })
+    };
+    if status == ffi::LUA_OK {
+        if !unsafe { super::security::exposed_state(co) } {
+            unsafe { ffi::lua_resetthread(co) };
+            return true;
+        }
+        return false;
+    }
+    if status == ffi::LUA_YIELD {
+        return false;
+    }
+    let err = unsafe { lua.exec_raw_lua(|raw| raw.rs_pop_error(co, status)) };
+    report_frames(lua, &err, thread_frames(lua, th));
+    false
+}
+
+#[inline]
+fn pop_pool_thread(lua: &Lua, pool_key: (Option<Ref>, Option<Ref>, u8)) -> Option<Thread> {
+    unsafe {
+        lua.with_app_data_mut::<FastHandlerPool, _>(|p| p.0.get_mut(&pool_key).and_then(Vec::pop))
+    }
+    .flatten()
+}
+
+#[inline]
+fn push_pool_thread(lua: &Lua, pool_key: (Option<Ref>, Option<Ref>, u8), th: Thread) {
+    let mut slot = Some(th);
+    let pushed = unsafe {
+        lua.with_app_data_mut::<FastHandlerPool, _>(|p| {
+            let v = p.0.entry(pool_key).or_default();
+            if v.len() < rustudio_core::mech::HANDLER_SPARE_THREADS {
+                if let Some(t) = slot.take() {
+                    v.push(t);
+                }
+            }
+        })
+    };
+    if pushed.is_none() {
+        if let Some(t) = slot {
+            let mut pool = FastHandlerPool::default();
+            pool.0.entry(pool_key).or_default().push(t);
+            lua.set_app_data(pool);
+        }
+    }
+}
+
 /// Invokes a single event handler on a pooled thread with profiling hooks.
 #[inline]
 fn invoke_handler(
     lua: &Lua,
     event: &str,
     f: Function,
+    f_script: Option<Ref>,
     ident: u8,
     owner: Option<Ref>,
     env: Option<Table>,
     call_args: Vec<Value>,
 ) {
+    let can_pool = env.is_none()
+        && !rustudio_core::bench::lua_prof_on()
+        && !crate::script_profiler::on()
+        && !rustudio_core::bench::hitch_on()
+        && (f_script.is_some()
+            || unsafe { lua.exec_raw_lua(|raw| super::security::script_slot_of_state(raw.state())) } == 0);
+    if can_pool {
+        let pool_key = (f_script, owner, ident);
+        let outermost = super::begin_budget(lua);
+        if let Some(th) = pop_pool_thread(lua, pool_key) {
+            let reuse = run_handler_direct(lua, &th, &f, &call_args, true);
+            if outermost {
+                super::end_budget(lua);
+            }
+            if reuse {
+                push_pool_thread(lua, pool_key, th);
+            }
+            return;
+        }
+        match domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident) {
+            Ok((th, _)) => {
+                super::security::set_script(lua, &th, owner);
+                if outermost {
+                    super::end_budget(lua);
+                }
+                resume(lua, &th, call_args);
+                if th.status() == ThreadStatus::Finished && !super::security::exposed(&th) {
+                    unsafe { mlua::ffi::lua_resetthread(th.state()) };
+                    push_pool_thread(lua, pool_key, th);
+                }
+            }
+            Err(e) => {
+                if outermost {
+                    super::end_budget(lua);
+                }
+                report(lua, &e);
+            }
+        }
+        return;
+    }
     let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).inspect(|(th, _)| {
         super::security::set_script(lua, th, owner);
         crate::globals_parity::set_thread_env(lua, th, env.as_ref());
@@ -357,12 +505,16 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
         Empty,
         One {
             func: Function,
+            f_script: Option<Ref>,
             ident: u8,
             owner: Option<Ref>,
             env: Option<Table>,
             removed: bool,
         },
-        Many(Vec<(u64, Function, u8, Option<Ref>, Option<Table>, bool)>),
+        Many {
+            list: Vec<(u64, Function, Option<Ref>, u8, Option<Ref>, Option<Table>, bool)>,
+            disconnect_gen: u64,
+        },
         Fallback,
     }
     let ancestry = rustudio_core::ukey!("AncestryChanged");
@@ -384,55 +536,80 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
             if count == 0 {
                 FastPlan::Empty
             } else if count == 1 {
-                let (id, func, ident, owner, env, once) = {
+                let (id, func, f_script, ident, owner, env, once) = {
                     let c = s.conns.get(key).unwrap().iter().find(|c| c.id <= seq).unwrap();
-                    (c.id, c.func.clone(), c.ident, c.owner, c.env.clone(), c.once)
+                    (c.id, c.func.clone(), c.f_script, c.ident, c.owner, c.env.clone(), c.once)
                 };
                 let removed = if once {
-                    s.remove_connections(key, false, |c| c.id == id)
+                    s.remove_conn_by_id(key, id)
                 } else {
                     false
                 };
-                FastPlan::One { func, ident, owner, env, removed }
+                FastPlan::One { func, f_script, ident, owner, env, removed }
             } else {
                 // `s.conns[key]` is appended in ascending `id` order, so `.rev()`
                 // is already exact LIFO without sorting.
+                let disconnect_gen = s.disconnect_gen;
                 let v = s.conns.get(key).unwrap();
                 let mut list = Vec::with_capacity(count);
                 for c in v.iter().rev() {
                     if c.id <= seq {
-                        list.push((c.id, c.func.clone(), c.ident, c.owner, c.env.clone(), c.once));
+                        list.push((c.id, c.func.clone(), c.f_script, c.ident, c.owner, c.env.clone(), c.once));
                     }
                 }
-                FastPlan::Many(list)
+                FastPlan::Many { list, disconnect_gen }
             }
         }
     };
 
     match plan {
         FastPlan::Empty => return,
-        FastPlan::One { func, ident, owner, env, removed } => {
+        FastPlan::One { func, f_script, ident, owner, env, removed } => {
             rustudio_core::bench::add("dis_resumes", 0.0, 1);
             let call_args = super::table_copy::materialize_args_owned(lua, args);
-            invoke_handler(lua, &key.1, func, ident, owner, env, call_args);
+            invoke_handler(lua, &key.1, func, f_script, ident, owner, env, call_args);
             if removed {
                 super::prune_listener(lua, key.0);
             }
             return;
         }
-        FastPlan::Many(list) => {
+        FastPlan::Many { list, disconnect_gen } => {
             let len = list.len();
             rustudio_core::bench::add("dis_resumes", 0.0, len as u64);
+            let fast_mode = !rustudio_core::bench::lua_prof_on()
+                && !crate::script_profiler::on()
+                && !rustudio_core::bench::hitch_on();
+            let has_tables = args.iter().any(|v| matches!(v, Value::Table(_)));
             let mut removed = false;
             let mut args_opt = Some(args);
-            for (idx, (id, f, ident, owner, env, once)) in list.into_iter().enumerate() {
-                // First non-Once handler cannot have been disconnected by an earlier handler.
-                if idx > 0 || once {
+            let mut gen_changed = false;
+            let outermost = if fast_mode { super::begin_budget(lua) } else { false };
+            let cur_script_slot = if fast_mode {
+                unsafe { lua.exec_raw_lua(|raw| super::security::script_slot_of_state(raw.state())) }
+            } else {
+                1
+            };
+            // Keep one pooled reset thread across consecutive handlers with the same
+            // `(f_script, owner, ident)` so multi-handler fires (Heartbeat/RenderStepped/
+            // BindableEvent/Changed) never touch the pool or clone `Thread` per handler!
+            let mut held: Option<((Option<Ref>, Option<Ref>, u8), Thread)> = None;
+            for (idx, (id, f, f_script, ident, owner, env, once)) in list.into_iter().enumerate() {
+                if idx > 0 && !gen_changed && !once {
+                    gen_changed = unsafe {
+                        lua.with_app_data_ref::<Signals, _>(|s| s.disconnect_gen != disconnect_gen)
+                    }
+                    .unwrap_or(true);
+                }
+                if (idx > 0 && gen_changed) || once {
                     let still_live = {
                         let Ok(mut s) = signals(lua) else { continue };
-                        let live = s.conns.get(key).is_some_and(|l| l.iter().any(|c| c.id == id));
+                        let live = s
+                            .conns
+                            .get(key)
+                            .is_some_and(|l| l.binary_search_by_key(&id, |c| c.id).is_ok());
                         if live && once {
-                            removed |= s.remove_connections(key, false, |c| c.id == id);
+                            removed |= s.remove_conn_by_id(key, id);
+                            gen_changed = true;
                         }
                         live
                     };
@@ -440,12 +617,70 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                         continue;
                     }
                 }
+                if fast_mode && env.is_none() && (f_script.is_some() || cur_script_slot == 0) && !has_tables {
+                    let pool_key = (f_script, owner, ident);
+                    let mut need_globals = false;
+                    let th = match held.take() {
+                        Some((hk, th)) if hk == pool_key => Some(th),
+                        Some((hk, old_th)) => {
+                            push_pool_thread(lua, hk, old_th);
+                            need_globals = true;
+                            pop_pool_thread(lua, pool_key)
+                        }
+                        None => {
+                            need_globals = true;
+                            pop_pool_thread(lua, pool_key)
+                        }
+                    };
+                    if let Some(th) = th {
+                        let reuse = run_handler_direct(lua, &th, &f, args_opt.as_deref().unwrap(), need_globals);
+                        if reuse {
+                            held = Some((pool_key, th));
+                        }
+                        continue;
+                    }
+                    match domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident) {
+                        Ok((th, _)) => {
+                            super::security::set_script(lua, &th, owner);
+                            let co = th.state();
+                            let st = unsafe {
+                                lua.exec_raw_lua(|raw| {
+                                    let cur = raw.state();
+                                    let nargs = push_args_raw(raw, cur, co, args_opt.as_deref().unwrap());
+                                    let mut nres: std::ffi::c_int = 0;
+                                    let st = mlua::ffi::lua_resume(co, cur, nargs, &mut nres);
+                                    if st == mlua::ffi::LUA_OK || st == mlua::ffi::LUA_YIELD {
+                                        mlua::ffi::lua_settop(co, 0);
+                                    }
+                                    st
+                                })
+                            };
+                            if st == mlua::ffi::LUA_OK {
+                                if !unsafe { super::security::exposed_state(co) } {
+                                    unsafe { mlua::ffi::lua_resetthread(co) };
+                                    held = Some((pool_key, th));
+                                }
+                            } else if st != mlua::ffi::LUA_YIELD {
+                                let err = unsafe { lua.exec_raw_lua(|raw| raw.rs_pop_error(co, st)) };
+                                report_frames(lua, &err, thread_frames(lua, &th));
+                            }
+                        }
+                        Err(e) => report(lua, &e),
+                    }
+                    continue;
+                }
                 let call_args = if idx + 1 == len {
                     super::table_copy::materialize_args_owned(lua, args_opt.take().unwrap())
                 } else {
                     super::table_copy::materialize_args(lua, args_opt.as_deref().unwrap())
                 };
-                invoke_handler(lua, &key.1, f, ident, owner, env, call_args);
+                invoke_handler(lua, &key.1, f, f_script, ident, owner, env, call_args);
+            }
+            if let Some((hk, th)) = held {
+                push_pool_thread(lua, hk, th);
+            }
+            if outermost {
+                super::end_budget(lua);
             }
             if removed {
                 super::prune_listener(lua, key.0);
@@ -461,6 +696,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
         Handler {
             id: u64,
             func: Function,
+            f_script: Option<Ref>,
             ident: u8,
             owner: Option<Ref>,
             env: Option<Table>,
@@ -480,6 +716,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 targets.push(Target::Handler {
                     id: c.id,
                     func: c.func.clone(),
+                    f_script: c.f_script,
                     ident: c.ident,
                     owner: c.owner,
                     env: c.env.clone(),
@@ -495,6 +732,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                         targets.push(Target::Handler {
                             id: c.id,
                             func: c.func.clone(),
+                            f_script: c.f_script,
                             ident: c.ident,
                             owner: c.owner,
                             env: c.env.clone(),
@@ -515,6 +753,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
             removed |= !now.is_empty();
         }
         for (id, th) in now {
+            s.waiter_threads.remove(&(th.to_pointer() as usize));
             targets.push(Target::Waiter { id, th });
         }
         (targets, removed)
@@ -532,7 +771,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     let mut args_opt = Some(args);
     for (idx, target) in targets.into_iter().enumerate() {
         match target {
-            Target::Handler { id, func: f, ident, owner, env, once, retired } => {
+            Target::Handler { id, func: f, f_script, ident, owner, env, once, retired } => {
                 // Verify connection was not disconnected by an earlier handler in this fire,
                 // and consume `Once` connections atomically before invoking them.
                 let still_live = {
@@ -556,7 +795,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 } else {
                     super::table_copy::materialize_args(lua, args_opt.as_deref().unwrap())
                 };
-                invoke_handler(lua, &key.1, f, ident, owner, env, call_args);
+                invoke_handler(lua, &key.1, f, f_script, ident, owner, env, call_args);
             }
             Target::Waiter { th, .. } => {
                 let call_args = if idx + 1 == len {

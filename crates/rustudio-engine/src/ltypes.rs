@@ -131,15 +131,23 @@ pub fn v3_opt(v: &Value) -> Option<LVector3> {
 /// userdata.
 pub fn vec_any<T: 'static>(v: &Value) -> Option<T> {
     let t = std::any::TypeId::of::<T>();
-    if t == std::any::TypeId::of::<LVector3>() {
-        // (T is LVector3: no boxing per call.)
-        let x = v3_opt(v)?;
-        return (&mut Some(x) as &mut dyn std::any::Any).downcast_mut::<Option<T>>()?.take();
+    macro_rules! try_inline {
+        ($ty:ty, $extract:expr) => {
+            if t == std::any::TypeId::of::<$ty>() {
+                let x: $ty = ($extract)(v)?;
+                return (&mut Some(x) as &mut dyn std::any::Any).downcast_mut::<Option<T>>()?.take();
+            }
+        };
     }
-    if t == std::any::TypeId::of::<LCFrame>() {
-        let x = LCFrame(cframe_value(v)?);
-        return (&mut Some(x) as &mut dyn std::any::Any).downcast_mut::<Option<T>>()?.take();
-    }
+    try_inline!(LVector3, v3_opt);
+    try_inline!(LCFrame, |v| cframe_value(v).map(LCFrame));
+    try_inline!(LVector2, vector2_value);
+    try_inline!(LColor3, color3_value);
+    try_inline!(LUDim, udim_value);
+    try_inline!(LUDim2, udim2_value);
+    try_inline!(LBrickColor, brickcolor_value);
+    try_inline!(LRect, rect_value);
+    try_inline!(LNumberRange, numberrange_value);
     None
 }
 
@@ -205,9 +213,21 @@ impl FromLua for LVector2 {
         ud::<LVector2>(&v)
             .ok_or_else(|| rt_err(format!("Vector2 expected, got {}", crate::cmeta::type_name(&v))))
     }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(v) = vector2_at(lua.state(), idx) {
+                return Ok(v);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
 }
 
 impl UserData for LVector2 {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(VECTOR2_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Vector2");
         for (name, i) in [("X", 0), ("Y", 1), ("x", 0), ("y", 1)] {
@@ -316,8 +336,69 @@ pub struct LCFrame(pub Xform);
 /// The Luau userdata tag of CFrames (mlua uses tag 1 for destructed
 /// userdata; Luau's own are past LUA_UTAG_LIMIT).
 pub const CFRAME_TAG: std::ffi::c_int = 70;
+pub const VECTOR2_TAG: std::ffi::c_int = 71;
+pub const COLOR3_TAG: std::ffi::c_int = 72;
+pub const UDIM_TAG: std::ffi::c_int = 73;
+pub const UDIM2_TAG: std::ffi::c_int = 74;
+pub const BRICKCOLOR_TAG: std::ffi::c_int = 75;
+pub const RECT_TAG: std::ffi::c_int = 76;
+pub const NUMBERRANGE_TAG: std::ffi::c_int = 77;
+pub const INST_TAG: std::ffi::c_int = 78;
+pub const OBJ_TAG: std::ffi::c_int = 79;
+pub const CONN_TAG: std::ffi::c_int = 80;
 const CFRAME_LEN: usize = std::mem::size_of::<Xform>();
 const _: () = assert!(CFRAME_LEN == 48);
+
+macro_rules! inline_tagged_helpers {
+    ($ty:ty, $tag:ident, $push:ident, $at:ident, $of:ident, $val:ident) => {
+        #[inline]
+        pub unsafe fn $push(l: *mut mlua::ffi::lua_State, v: $ty) {
+            unsafe {
+                let p = mlua::ffi::lua_newuserdatataggedwithmetatable(l, std::mem::size_of::<$ty>(), $tag) as *mut $ty;
+                p.write_unaligned(v);
+            }
+        }
+        #[inline]
+        pub unsafe fn $at(l: *mut mlua::ffi::lua_State, idx: std::ffi::c_int) -> Option<$ty> {
+            unsafe {
+                let p = mlua::ffi::lua_touserdatatagged(l, idx, $tag) as *const $ty;
+                (!p.is_null()).then(|| p.read_unaligned())
+            }
+        }
+        #[inline]
+        pub fn $of(u: &mlua::AnyUserData) -> Option<$ty> {
+            use std::sync::atomic::Ordering;
+            if CF_HEADER.load(Ordering::Relaxed) == 1 {
+                let p = u.to_pointer() as *const u8;
+                if !p.is_null() {
+                    unsafe {
+                        if *p.sub(13) == $tag as u8
+                            && (p.sub(12) as *const i32).read_unaligned() == std::mem::size_of::<$ty>() as i32
+                        {
+                            return Some((p as *const $ty).read_unaligned());
+                        }
+                    }
+                }
+            }
+            u.borrow::<$ty>().ok().map(|r| *r)
+        }
+        #[inline]
+        pub fn $val(v: &Value) -> Option<$ty> {
+            match v {
+                Value::UserData(u) => $of(u),
+                _ => None,
+            }
+        }
+    };
+}
+
+inline_tagged_helpers!(LVector2, VECTOR2_TAG, vector2_push, vector2_at, vector2_of, vector2_value);
+inline_tagged_helpers!(LColor3, COLOR3_TAG, color3_push, color3_at, color3_of, color3_value);
+inline_tagged_helpers!(LUDim, UDIM_TAG, udim_push, udim_at, udim_of, udim_value);
+inline_tagged_helpers!(LUDim2, UDIM2_TAG, udim2_push, udim2_at, udim2_of, udim2_value);
+inline_tagged_helpers!(LBrickColor, BRICKCOLOR_TAG, brickcolor_push, brickcolor_at, brickcolor_of, brickcolor_value);
+inline_tagged_helpers!(LRect, RECT_TAG, rect_push, rect_at, rect_of, rect_value);
+inline_tagged_helpers!(LNumberRange, NUMBERRANGE_TAG, numberrange_push, numberrange_at, numberrange_of, numberrange_value);
 
 /// Pushes a new CFrame on `l`. The VM's CFrame metatable must be
 /// installed (`cframe_ready`); the caller has a free stack slot.
@@ -409,7 +490,29 @@ pub fn cframe_of(u: &mlua::AnyUserData) -> Option<Xform> {
 /// included; mlua's `metatable()` knows only its own userdata), else
 /// "userdata".
 pub fn userdata_type_name(u: &mlua::AnyUserData) -> String {
-    if cframe_of(u).is_some() {
+    if CF_HEADER.load(std::sync::atomic::Ordering::Relaxed) == 1 {
+        let p = u.to_pointer() as *const u8;
+        if !p.is_null() {
+            let tag = unsafe { *p.sub(13) } as std::ffi::c_int;
+            let name = match tag {
+                CFRAME_TAG => Some("CFrame"),
+                VECTOR2_TAG => Some("Vector2"),
+                COLOR3_TAG => Some("Color3"),
+                UDIM_TAG => Some("UDim"),
+                UDIM2_TAG => Some("UDim2"),
+                BRICKCOLOR_TAG => Some("BrickColor"),
+                RECT_TAG => Some("Rect"),
+                NUMBERRANGE_TAG => Some("NumberRange"),
+                INST_TAG => Some("Instance"),
+                OBJ_TAG => Some("Object"),
+                CONN_TAG => Some("RBXScriptConnection"),
+                _ => None,
+            };
+            if let Some(n) = name {
+                return n.into();
+            }
+        }
+    } else if cframe_of(u).is_some() {
         return "CFrame".into();
     }
     u.metatable().ok().and_then(|m| m.get::<String>("__type").ok()).unwrap_or_else(|| "userdata".into())
@@ -839,9 +942,18 @@ impl FromLua for LColor3 {
         ud::<LColor3>(&v)
             .ok_or_else(|| rt_err(format!("Color3 expected, got {}", crate::cmeta::type_name(&v))))
     }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(c) = color3_at(lua.state(), idx) {
+                return Ok(c);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
 }
 
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+pub(crate) fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     let h = h * 6.0;
     let sector = h.floor();
     if sector < 0.0 {
@@ -862,7 +974,7 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     }
 }
 
-fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
+pub(crate) fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     // C++ std::max / std::min semantics: `(a < b) ? b : a` / `(b < a) ? b : a`.
     // When R is NaN, both stay NaN → (NaN, NaN, NaN); when G/B are NaN and R
     // is finite, R is kept → finite (H, S, V), matching Roblox.
@@ -940,6 +1052,9 @@ fn contrast_methods_enabled(name: &str) -> LResult<()> {
 }
 
 impl UserData for LColor3 {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(COLOR3_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Color3");
         for (name, i) in [("R", 0), ("G", 1), ("B", 2), ("r", 0), ("g", 1), ("b", 2)] {
@@ -1022,6 +1137,15 @@ impl FromLua for LBrickColor {
         ud::<LBrickColor>(&v)
             .ok_or_else(|| rt_err(format!("BrickColor expected, got {}", crate::cmeta::type_name(&v))))
     }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(b) = brickcolor_at(lua.state(), idx) {
+                return Ok(b);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
 }
 
 /// Roblox's 128-entry `BrickColor.palette(0..127)` table.
@@ -1068,6 +1192,9 @@ pub fn nearest_brick(rgb: [u8; 3]) -> BrickColor {
 }
 
 impl UserData for LBrickColor {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(BRICKCOLOR_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "BrickColor");
         f.add_field_method_get("Name", |_, this| Ok(this.0.to_string()));
@@ -1109,9 +1236,21 @@ impl FromLua for LUDim {
         ud::<LUDim>(&v)
             .ok_or_else(|| rt_err(format!("UDim expected, got {}", crate::cmeta::type_name(&v))))
     }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(u) = udim_at(lua.state(), idx) {
+                return Ok(u);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
 }
 
 impl UserData for LUDim {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(UDIM_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "UDim");
         f.add_field_method_get("Scale", |_, this| Ok(this.scale as f64));
@@ -1152,9 +1291,21 @@ impl FromLua for LUDim2 {
         ud::<LUDim2>(&v)
             .ok_or_else(|| rt_err(format!("UDim2 expected, got {}", crate::cmeta::type_name(&v))))
     }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(u) = udim2_at(lua.state(), idx) {
+                return Ok(u);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
 }
 
 impl UserData for LUDim2 {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(UDIM2_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "UDim2");
         f.add_field_method_get("X", |_, this| Ok(this.x));
@@ -1522,6 +1673,7 @@ fn f(v: &Value) -> f32 {
 /// Enum into `globals`.
 pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     crate::dtmeta::install_cframe(lua)?;
+    crate::dtmeta::install_inline_datatypes(lua)?;
     install_font(lua, g)?;
     crate::sharedtable::install(lua, g)?;
     install_vector3(lua)?;
@@ -2379,9 +2531,26 @@ pub struct LNumberRange {
     pub min: f32,
     pub max: f32,
 }
-from_ud!(LNumberRange, "NumberRange");
+impl FromLua for LNumberRange {
+    fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
+        ud::<LNumberRange>(&v)
+            .ok_or_else(|| rt_err(format!("NumberRange expected, got {}", crate::cmeta::type_name(&v))))
+    }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(nr) = numberrange_at(lua.state(), idx) {
+                return Ok(nr);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
+}
 
 impl UserData for LNumberRange {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(NUMBERRANGE_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "NumberRange");
         f.add_field_method_get("Min", |_, this| Ok(this.min as f64));
@@ -2672,9 +2841,26 @@ pub struct LRect {
     pub min: Vec2,
     pub max: Vec2,
 }
-from_ud!(LRect, "Rect");
+impl FromLua for LRect {
+    fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
+        ud::<LRect>(&v)
+            .ok_or_else(|| rt_err(format!("Rect expected, got {}", crate::cmeta::type_name(&v))))
+    }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(r) = rect_at(lua.state(), idx) {
+                return Ok(r);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
+}
 
 impl UserData for LRect {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(RECT_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Rect");
         f.add_field_method_get("Min", |_, this| Ok(LVector2(this.min)));
@@ -5379,20 +5565,24 @@ impl UserData for LFont {
 /// tables (an admin script's Wrap copied their fields and lost Connect; another admin script
 /// Admin's Flux assigned to FocusLost).
 pub struct LSignal {
-    data: Table,
-    methods: Table,
+    pub(crate) inst: rbx_dom_weak::types::Ref,
+    pub(crate) name: rbx_dom_weak::Ustr,
+    /// `None` for standard Instance signals (zero Table allocation / zero registry refs);
+    /// `Some((data, methods))` only for custom Lua signals (`LuaSignal.new()`).
+    custom: Option<(Table, Table)>,
 }
 
 impl LSignal {
-    /// The event's state table (shared by every object for one event).
-    pub fn data(&self) -> &Table {
-        &self.data
-    }
-    pub fn methods(&self) -> &Table {
-        &self.methods
+    #[inline]
+    pub fn inst_signal(inst: rbx_dom_weak::types::Ref, name: rbx_dom_weak::Ustr) -> LSignal {
+        LSignal { inst, name, custom: None }
     }
     pub fn new(data: Table, methods: Table) -> LSignal {
-        LSignal { data, methods }
+        LSignal {
+            inst: rbx_dom_weak::types::Ref::none(),
+            name: rbx_dom_weak::Ustr::default(),
+            custom: Some((data, methods)),
+        }
     }
 }
 
@@ -5410,16 +5600,30 @@ impl UserData for LSignal {
                 let inner = lua.create_function(|lua, (this, key): (mlua::AnyUserData, String)| {
                     let key = key.split('\0').next().unwrap_or(&key);
                     let this = this.borrow::<LSignal>()?;
-                    let v: Value = this.data.raw_get(key)?;
-                    if !v.is_nil() {
-                        return Ok(v);
-                    }
-                    if let Value::Function(f) = this.methods.raw_get::<Value>(key)? {
-                        // ConnectParallel checks its Actor rule before self
-                        //.
-                        let self_type = (!matches!(key, "ConnectParallel" | "connectParallel")).then_some("RBXScriptSignal");
-                        return crate::cmeta::method(lua, key, None, Some(f), self_type)
-                            .map(Value::Function);
+                    if let Some((data, methods)) = &this.custom {
+                        let v: Value = data.raw_get(key)?;
+                        if !v.is_nil() {
+                            return Ok(v);
+                        }
+                        if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                            let self_type = (!matches!(key, "ConnectParallel" | "connectParallel")).then_some("RBXScriptSignal");
+                            return crate::cmeta::method(lua, key, None, Some(f), self_type)
+                                .map(Value::Function);
+                        }
+                    } else {
+                        if key == "__inst" {
+                            return crate::runtime::inst_value(lua, this.inst);
+                        }
+                        if key == "__name" {
+                            return Ok(Value::String(lua.create_string(this.name.as_str())?));
+                        }
+                        if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
+                            if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                                let self_type = (!matches!(key, "ConnectParallel" | "connectParallel")).then_some("RBXScriptSignal");
+                                return crate::cmeta::method(lua, key, None, Some(f), self_type)
+                                    .map(Value::Function);
+                            }
+                        }
                     }
                     Err(rt_err(format!("{key} is not a valid member of RBXScriptSignal")))
                 })?;
@@ -5444,11 +5648,17 @@ impl UserData for LSignal {
                         };
                         let key = key.split('\0').next().unwrap_or(&key);
                         let this = this.borrow::<LSignal>()?;
-                        if let Value::Function(f) = this.methods.raw_get::<Value>(key)? {
-                            return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
-                        }
-                        if let Value::Function(f) = this.data.raw_get::<Value>(key)? {
-                            return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                        if let Some((data, methods)) = &this.custom {
+                            if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                                return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                            }
+                            if let Value::Function(f) = data.raw_get::<Value>(key)? {
+                                return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                            }
+                        } else if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
+                            if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                                return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                            }
                         }
                         Ok(mlua::MultiValue::from_iter([
                             Value::Boolean(false),
@@ -5458,7 +5668,61 @@ impl UserData for LSignal {
                         ]))
                     },
                 )?;
-                crate::cmeta::simple_namecall(lua, dispatch, Some("RBXScriptSignal"))
+                let fallback = crate::cmeta::simple_namecall(lua, dispatch, Some("RBXScriptSignal"))?;
+                unsafe extern "C-unwind" fn signal_namecall_fast(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+                    use mlua::ffi;
+                    unsafe {
+                        let n = ffi::lua_gettop(l);
+                        if n == 2 && ffi::lua_type(l, 2) == ffi::LUA_TFUNCTION {
+                            let name = ffi::lua_namecallatom(l, std::ptr::null_mut());
+                            if !name.is_null() {
+                                let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
+                                let once = if bytes == b"Connect" || bytes == b"connect" {
+                                    Some(false)
+                                } else if bytes == b"Once" {
+                                    Some(true)
+                                } else {
+                                    None
+                                };
+                                if let Some(once) = once {
+                                    let lua = Lua::get_or_init_from_ptr(l);
+                                    if let Some((inst, uname)) = lua.peek_userdata_scoped::<LSignal, _>(l, 1, |s| (s.inst, s.name)) {
+                                        if inst.is_some()
+                                            && crate::runtime::connect_signal_fast(lua, l, inst, uname, once)
+                                        {
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+                        ffi::lua_insert(l, 1);
+                        ffi::lua_pcallyieldable(l, n, ffi::LUA_MULTRET, 0)
+                    }
+                }
+                unsafe extern "C-unwind" fn signal_namecall_cont(
+                    l: *mut mlua::ffi::lua_State,
+                    status: std::ffi::c_int,
+                ) -> std::ffi::c_int {
+                    unsafe {
+                        if status != mlua::ffi::LUA_OK {
+                            mlua::ffi::lua_error(l);
+                        }
+                        mlua::ffi::lua_gettop(l)
+                    }
+                }
+                unsafe {
+                    lua.exec_raw::<mlua::Function>(fallback, |l| {
+                        mlua::ffi::lua_pushcclosurek(
+                            l,
+                            signal_namecall_fast,
+                            std::ptr::null(),
+                            1,
+                            Some(signal_namecall_cont),
+                        );
+                    })
+                }
             })
         });
     }
@@ -5468,18 +5732,27 @@ impl UserData for LSignal {
         // RBXScriptSignal.values: `a == b`, not rawequal); equal when they
         // are the same event.
         m.add_meta_function(mlua::MetaMethod::Eq, |_, (a, b): (Value, Value)| {
-            let data = |v: &Value| match v {
-                Value::UserData(u) => u.borrow::<LSignal>().ok().map(|s| s.data.clone()),
-                _ => None,
+            let (Value::UserData(ua), Value::UserData(ub)) = (&a, &b) else {
+                return Ok(false);
             };
-            Ok(match (data(&a), data(&b)) {
-                (Some(x), Some(y)) => x == y,
+            let (Ok(sa), Ok(sb)) = (ua.borrow::<LSignal>(), ub.borrow::<LSignal>()) else {
+                return Ok(false);
+            };
+            Ok(match (&sa.custom, &sb.custom) {
+                (None, None) => sa.inst == sb.inst && sa.name == sb.name,
+                (Some((da, _)), Some((db, _))) => da == db,
                 _ => false,
             })
         });
         m.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
-            let name: Option<String> = this.data.raw_get("__name")?;
-            let raw = name.as_deref().unwrap_or("Event");
+            let custom_name;
+            let raw: &str = if let Some((data, _)) = &this.custom {
+                custom_name = data.raw_get::<Option<String>>("__name")?;
+                custom_name.as_deref().unwrap_or("Event")
+            } else {
+                let s = this.name.as_str();
+                if s.is_empty() { "Event" } else { s }
+            };
             if let Some(prop) = raw.strip_prefix("Changed:") {
                 Ok(format!("Signal {prop}Changed"))
             } else {
@@ -5491,8 +5764,28 @@ impl UserData for LSignal {
 
 pub fn install_font(lua: &Lua, g: &Table) -> LResult<()> {
     g.set(
+        "__rs_set_signal_methods",
+        lua.create_function(|lua, methods: Table| {
+            lua.set_named_registry_value("rs_sig_methods", methods)
+        })?,
+    )?;
+    g.set(
+        "__rs_make_inst_signal",
+        lua.create_function(|_, (inst, name): (Value, mlua::LuaString)| {
+            let r = crate::runtime::opt_inst(&inst).unwrap_or_else(rbx_dom_weak::types::Ref::none);
+            let uname = name
+                .to_str()
+                .ok()
+                .map(|t| rbx_dom_weak::ustr(&t))
+                .unwrap_or_default();
+            Ok(LSignal::inst_signal(r, uname))
+        })?,
+    )?;
+    g.set(
         "__rs_make_signal",
-        lua.create_function(|_, (data, methods): (Table, Table)| Ok(LSignal { data, methods }))?,
+        lua.create_function(|_, (data, methods): (Table, Table)| {
+            Ok(LSignal::new(data, methods))
+        })?,
     )?;
     let t = lua.create_table()?;
     t.set(
@@ -5584,26 +5877,73 @@ pub fn enum_value(lua: &Lua, item: LEnumItem) -> LResult<Value> {
 /// so a property read of an enum (Material, …) finds it without making the
 /// item's names or the registry table's text key first.
 #[derive(Default)]
-struct EnumItems(rustc_hash::FxHashMap<(rbx_dom_weak::Ustr, u32), mlua::AnyUserData>);
+pub(crate) struct EnumItems {
+    map: rustc_hash::FxHashMap<(rbx_dom_weak::Ustr, u32), (mlua::AnyUserData, i32)>,
+    next_slot: i32,
+    pub(crate) reg_key: Option<mlua::RegistryKey>,
+}
+
 
 /// `enum_value(LEnumItem::from_value(enum_type, value))`, the same userdata
 /// (None: no such item).
 pub fn enum_value_of(lua: &Lua, enum_type: &str, value: u32) -> LResult<Option<Value>> {
     let k = (rustudio_core::doc::key(enum_type), value);
-    if let Some(u) = lua.app_data_ref::<EnumItems>().and_then(|c| c.0.get(&k).cloned()) {
+    if let Some(u) = lua.app_data_ref::<EnumItems>().and_then(|c| c.map.get(&k).map(|(u, _)| u.clone())) {
         return Ok(Some(Value::UserData(u)));
     }
     let Some(item) = LEnumItem::from_value(enum_type, value) else { return Ok(None) };
     let v = enum_value(lua, item)?;
     if let Value::UserData(u) = &v {
         if lua.app_data_ref::<EnumItems>().is_none() {
-            lua.set_app_data(EnumItems::default());
+            let slots_tbl = lua.create_table()?;
+            let reg_key = lua.create_registry_value(slots_tbl)?;
+            lua.set_app_data(EnumItems { map: Default::default(), next_slot: 0, reg_key: Some(reg_key) });
         }
-        if let Some(mut c) = lua.app_data_mut::<EnumItems>() {
-            c.0.insert(k, u.clone());
+        let slot_and_tbl = if let Some(mut c) = lua.app_data_mut::<EnumItems>() {
+            c.next_slot += 1;
+            let slot = c.next_slot;
+            c.map.insert(k, (u.clone(), slot));
+            c.reg_key.as_ref().and_then(|rk| lua.registry_value::<Table>(rk).ok()).map(|t| (slot, t))
+        } else {
+            None
+        };
+        if let Some((slot, tbl)) = slot_and_tbl {
+            let _ = tbl.raw_set(slot, u.clone());
         }
     }
     Ok(Some(v))
+}
+
+/// Pushes the cached `EnumItem` for `(enum_type, value)` onto `l` using a single `lua_rawgeti`,
+/// returning `true` on cache hit (pushing nothing on miss).
+///
+/// # Safety
+/// `l` is a running thread of `lua` with 2 free stack slots.
+#[inline]
+pub(crate) unsafe fn enum_push_cached_ustr(lua: &Lua, l: *mut mlua::ffi::lua_State, enum_type: rbx_dom_weak::Ustr, value: u32) -> bool {
+    let hit = unsafe {
+        lua.with_app_data_ref::<EnumItems, _>(|c| {
+            let rk = c.reg_key.as_ref()?;
+            let slot = c.map.get(&(enum_type, value)).map(|(_, slot)| *slot)?;
+            Some((rk.id(), slot))
+        })
+    }
+    .flatten();
+    if let Some((tbl_id, slot)) = hit {
+        unsafe {
+            if mlua::ffi::lua_rawgeti(l, mlua::ffi::LUA_REGISTRYINDEX, tbl_id as _) == mlua::ffi::LUA_TTABLE {
+                let ty = mlua::ffi::lua_rawgeti(l, -1, slot as _);
+                mlua::ffi::lua_remove(l, -2);
+                if ty == mlua::ffi::LUA_TUSERDATA {
+                    return true;
+                }
+                mlua::ffi::lua_pop(l, 1);
+            } else {
+                mlua::ffi::lua_pop(l, 1);
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

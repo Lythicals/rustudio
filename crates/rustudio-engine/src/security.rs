@@ -379,6 +379,51 @@ pub fn exposed(th: &Thread) -> bool {
     unsafe { ffi::lua_getthreaddata(state_of(th)) as usize & EXPOSED != 0 }
 }
 
+/// Whether a script may hold the raw thread state `state` (`coroutine.running` was called on it).
+#[inline]
+pub unsafe fn exposed_state(state: *mut ffi::lua_State) -> bool {
+    unsafe { ffi::lua_getthreaddata(state) as usize & EXPOSED != 0 }
+}
+
+/// Identity of a raw Luau thread state.
+#[inline]
+pub unsafe fn ident_of_state(state: *mut ffi::lua_State) -> u8 {
+    unsafe { ident_of(state) }
+}
+
+/// Owning script slot of a raw Luau thread state (`0` = no script).
+#[inline]
+pub(crate) unsafe fn script_slot_of_state(state: *mut ffi::lua_State) -> u32 {
+    unsafe { script_slot_of(state) }
+}
+
+/// Owning script of a raw Luau thread state, if any.
+#[inline]
+pub unsafe fn script_of_state(lua: &Lua, state: *mut ffi::lua_State) -> Option<Ref> {
+    let slot = unsafe { script_slot_of(state) };
+    if slot == 0 {
+        return None;
+    }
+    resolve_script(lua, slot)
+}
+
+/// Whether `name` is an event name that has a security capability rule.
+#[inline]
+pub fn is_restricted_event(name: &str) -> bool {
+    static SET: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> = std::sync::LazyLock::new(|| {
+        let mut s = rustc_hash::FxHashSet::default();
+        if let Some(r) = rules() {
+            for (name, list) in &r.by_name {
+                if list.iter().any(|x| x.kind == MKind::Event) {
+                    s.insert(*name);
+                }
+            }
+        }
+        s
+    });
+    SET.contains(name)
+}
+
 /// Luau's thread-creation callback: a new thread takes its parent's identity
 /// and owning script (not its exposed bit: nothing has handed the new thread out yet).
 unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut ffi::lua_State) {
@@ -406,7 +451,7 @@ pub fn install_thread_hook(lua: &Lua) -> mlua::Result<()> {
 
 /// The running thread's identity.
 pub fn current(lua: &Lua) -> u8 {
-    unsafe { ident_of(state_of(&lua.current_thread())) }
+    unsafe { ident_of(lua.exec_raw_lua(|raw| raw.state())) }
 }
 
 pub fn set_current(lua: &Lua, id: u8) {
@@ -445,7 +490,7 @@ pub fn thread_script(lua: &Lua, th: &Thread) -> Option<Ref> {
 
 /// The owning script of the currently running thread, if any.
 pub fn current_script(lua: &Lua) -> Option<Ref> {
-    thread_script(lua, &lua.current_thread())
+    unsafe { script_of_state(lua, lua.exec_raw_lua(|raw| raw.state())) }
 }
 
 /// Raw owning-script slot of the currently running thread (`0` = none).
@@ -560,6 +605,37 @@ pub(crate) fn is_engine_function(f: &Function) -> bool {
         || s == b"web_social_http"
         || s == b"web_social_web"
         || s == b"stub-default"
+}
+
+/// Zero-allocation check whether the Luau function at stack index `idx` on `l`
+/// was defined in rustudio's own engine Lua (matches `is_engine_function`).
+#[inline]
+pub(crate) unsafe fn is_engine_function_at(l: *mut ffi::lua_State, idx: std::ffi::c_int) -> bool {
+    unsafe {
+        let top = ffi::lua_gettop(l);
+        let abs = if idx > 0 { idx } else { top + idx + 1 };
+        let level = abs - top - 1;
+        if level >= 0 {
+            return false;
+        }
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        if ffi::lua_getinfo(l, level, c"s".as_ptr(), &mut ar) == 0 || ar.source.is_null() {
+            return false;
+        }
+        let bytes = std::ffi::CStr::from_ptr(ar.source).to_bytes();
+        if bytes.starts_with(b"@") {
+            return false;
+        }
+        let s = bytes.strip_prefix(b"=").unwrap_or(bytes);
+        s.starts_with(b"rustudio.")
+            || s.starts_with(b"gui_input.")
+            || s == b"StudioTestService"
+            || s == b"geometry_ops"
+            || s == b"geometry_nav"
+            || s == b"web_social_http"
+            || s == b"web_social_web"
+            || s == b"stub-default"
+    }
 }
 
 /// Who is asking: Some(true) rustudio's own Lua, Some(false) a script (or
