@@ -785,15 +785,19 @@ local function parse_sequence(kfs)
     table.sort(frames, function(x, y) return x.t < y.t end)
     -- Also extract NumberPose FACS channels under Keyframes (matching Studio).
     local facs = {}
+    local numbers_linear = true
     local function walk_number_poses(parent, t)
         for _, child in parent:GetChildren() do
             if child:IsA("NumberPose") then
+                local style = child.EasingStyle
+                if style ~= Enum.PoseEasingStyle.Linear then
+                    numbers_linear = false
+                end
                 if child.Weight > 0 then
-                    local style = child.EasingStyle
                     local mode = if style == Enum.PoseEasingStyle.Constant then 0 elseif style == Enum.PoseEasingStyle.Cubic or style == Enum.PoseEasingStyle.CubicV2 then 2 else 1
                     local list = facs[child.Name]
                     if not list then list = {}; facs[child.Name] = list end
-                    table.insert(list, { t = t, mode = mode, v = child.Value, left = 0, right = 0 })
+                    table.insert(list, { t = t, mode = mode, v = child.Value, left = 0, right = 0, style = style.Name, dir = child.EasingDirection.Name })
                 end
             elseif child:IsA("PoseBase") or child:IsA("Folder") then
                 walk_number_poses(child, t)
@@ -808,7 +812,7 @@ local function parse_sequence(kfs)
     for _, list in facs do
         table.sort(list, function(a, b) return a.t < b.t end)
     end
-    return { joints = joints, frames = frames, facs = facs, length = length, loop = kfs.Loop, priority = kfs.Priority }
+    return { joints = joints, frames = frames, facs = facs, length = length, loop = kfs.Loop, priority = kfs.Priority, numbers_linear = numbers_linear }
 end
 
 -- The sequence for an AnimationId: parsed, nil + true while its asset is

@@ -612,13 +612,17 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
             let mut keys = Vec::new();
             for k in list.sequence_values::<Table>() {
                 let k = k?;
+                let pose_ease = match (k.get::<Option<String>>("style")?, k.get::<Option<String>>("dir")?) {
+                    (Some(s), Some(d)) => Some((ustr(&s), ustr(&d))),
+                    _ => None,
+                };
                 keys.push(FloatKey {
                     t: k.get("t")?,
                     mode: k.get::<Option<u8>>("mode")?.unwrap_or(1),
                     v: k.get::<Option<f64>>("v")?.unwrap_or(0.0),
                     left: k.get::<Option<f64>>("left")?.unwrap_or(0.0),
                     right: k.get::<Option<f64>>("right")?.unwrap_or(0.0),
-                    pose_ease: None,
+                    pose_ease,
                     packed: false,
                 });
             }
@@ -626,6 +630,19 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
                 facs.insert(ustr(&name), keys);
             }
         }
+    }
+    let length = t.get::<Option<f64>>("length")?.unwrap_or(0.0);
+    let curve = t.get::<Option<bool>>("curve")?.unwrap_or(false);
+    if !curve {
+        let numbers_linear = t.get::<Option<bool>>("numbers_linear")?.unwrap_or(true);
+        maybe_pack_kfs(&mut frames, &mut keyframes, &mut facs, length, numbers_linear);
+        for list in keyframes.values_mut() {
+            list.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+        for list in facs.values_mut() {
+            list.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+        frames.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
     let rig = match opt_inst(&t.get::<Value>("rig")?) {
         Some(r) => {
@@ -640,10 +657,10 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
         curves,
         facs,
         frames,
-        length: t.get::<Option<f64>>("length")?.unwrap_or(0.0),
+        length,
         looped: t.get::<Option<bool>>("loop")?.unwrap_or(false),
         priority: t.get("priority")?,
-        curve: t.get::<Option<bool>>("curve")?.unwrap_or(false),
+        curve,
     })
 }
 
