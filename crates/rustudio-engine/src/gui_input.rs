@@ -1119,6 +1119,7 @@ impl Gui {
             self.cache.clear();
             self.clear_billboard_canvases();
             self.text_fit.clear_galleys();
+            self.no_cache = Some("atlas reset");
             self.cache_with.atlas = cur_atlas;
             self.cache_with.fill = cur_fill;
             self.cache_with.atlas_gen = cur_gen;
@@ -2414,6 +2415,9 @@ impl Gui {
                             }
                             if it.clip != Rect::EVERYTHING {
                                 mesh = clip_mesh(mesh, it.clip);
+                            }
+                            if let Some(planes) = &it.rot_clips {
+                                mesh = clip_mesh_planes(mesh, planes);
                             }
                             Some((b, Arc::new(mesh)))
                         });

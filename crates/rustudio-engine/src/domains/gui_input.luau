@@ -2080,11 +2080,11 @@ local function check_tween(v)
 end
 methods["StyleRule.GetDefaultPropertyTransition"] = function(r) return trans_of(r)["*"] end
 methods["StyleRule.SetDefaultPropertyTransition"] = function(r, v)
-    if check_tween(v) then trans_of(r)["*"] = norm_tween(v) props_gen += 1 end
+    if check_tween(v) then trans_of(r)["*"] = norm_tween(v) props_gen += 1 styles_dirty = true end
 end
 methods["StyleRule.GetPropertyTransitions"] = function(r) return copy(trans_of(r)) end
 methods["StyleRule.SetPropertyTransition"] = function(r, name, v)
-    if check_tween(v) then trans_of(r)[tostring(name)] = norm_tween(v) props_gen += 1 end
+    if check_tween(v) then trans_of(r)[tostring(name)] = norm_tween(v) props_gen += 1 styles_dirty = true end
 end
 methods["StyleRule.SetPropertyTransitions"] = function(r, t)
     if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
@@ -2094,6 +2094,7 @@ methods["StyleRule.SetPropertyTransitions"] = function(r, t)
     end
     rule_trans[r] = o
     props_gen += 1
+    styles_dirty = true
 end
 end
 local rule_sel_err_cache = setmetatable({}, { __mode = "k" })

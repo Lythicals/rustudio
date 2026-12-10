@@ -320,10 +320,11 @@ impl TextureAtlas {
             self.overflowed = true; // this will signal the user that we need to recreate the texture atlas next frame.
             self.generation = ATLAS_GENERATION.fetch_add(1, Ordering::Relaxed);
             let need = (y + h).min(self.max_height());
-            let old_height = self.image.height();
-            if resize_to_min_height(&mut self.image, need) && self.dirty != Rectu::EVERYTHING {
-                self.grown_from.get_or_insert(old_height);
-            }
+            resize_to_min_height(&mut self.image, need);
+            // Overflow reuses old atlas rows and bumps generation: upload the
+            // full atlas image instead of a partial delta or grown-only copy.
+            self.dirty = Rectu::EVERYTHING;
+            self.grown_from = None;
         } else {
             let old_height = self.image.height();
             if resize_to_min_height(&mut self.image, required_height) {

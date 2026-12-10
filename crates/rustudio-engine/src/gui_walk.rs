@@ -789,6 +789,9 @@ impl Aff {
 pub(super) struct Item {
     pub shape: Shape,
     pub clip: Rect,
+    /// Canvas-space half-planes `[nx, ny, d]` (`nx*x + ny*y + d >= 0` inside)
+    /// from rotated `ClipsDescendants` / `CanvasGroup` ancestors, if any.
+    pub rot_clips: Option<Arc<[[f32; 3]]>>,
     pub aff: Aff,
     pub z: i32,
     pub seq: usize,
@@ -935,6 +938,7 @@ impl Walk<'_, '_> {
         self.items.push(Item {
             shape,
             clip: dn.clip,
+            rot_clips: self.gui.rot_clips_arc.clone(),
             aff: dn.aff,
             z: dn.z,
             seq: self.seq,
@@ -2638,6 +2642,7 @@ impl Walk<'_, '_> {
         }
         let key = self.memo_key(parent, laid, &dn);
         let memo_hit = !self.gui.memo_off
+            && self.gui.rot_clips.is_empty()
             && self.gui.memo.get(&k).is_some_and(|m| {
                 m.key == key
                     && m.segs.iter().all(|s| match s {
@@ -2691,7 +2696,7 @@ impl Walk<'_, '_> {
             self.cur = cur;
             self.close_own();
             let rec = self.rec.pop().unwrap();
-            if self.gui.no_cache.is_none() {
+            if self.gui.no_cache.is_none() && self.gui.rot_clips.is_empty() {
                 self.gui.memo.insert(k, Memo { key, segs: rec.segs });
             } else {
                 self.gui.memo.remove(&k);
@@ -2877,6 +2882,8 @@ impl Walk<'_, '_> {
                 std::mem::take(&mut self.rec),
                 self.gui.walk_reads.len(),
                 self.gui.walk_kids.len(),
+                std::mem::take(&mut self.gui.rot_clips),
+                self.gui.rot_clips_arc.take(),
             )
         });
         let cg_hits_start = self.hits.len();
@@ -3116,7 +3123,7 @@ impl Walk<'_, '_> {
         if text_class {
             let text_base = if border_inset > 0.0 { collapse_inverted(rect.shrink(border_inset)) } else { rect };
             let text_rect = padded(d, r, text_base, me.scale);
-            let fill_grad = (!culled).then(|| gradient.map(|g| GradLut::new(d, g, rect))).flatten();
+            let fill_grad = (!culled).then(|| gradient.map(|g| Grad::new(d, g, rect))).flatten();
             let drawn_before = self.items.len();
             let seq_before = self.seq;
             let (tb, fits) = self.text(r, &class, text_rect, &draw_me, text_stroke, fill_grad, rect);
@@ -3213,7 +3220,8 @@ impl Walk<'_, '_> {
             content = content.shrink(6.0 * me.scale);
         }
         let mut child_me = draw_me;
-        if (boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group) && child_me.aff.is_id() {
+        let mut rot_clip_restore: Option<(usize, Option<Arc<[[f32; 3]]>>)> = None;
+        if boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group {
             let mut clip_box = rect;
             if !offscreen_canvas {
                 if let Some((safe_c, screen_c)) = self.fullscreen_ext {
@@ -3226,7 +3234,41 @@ impl Walk<'_, '_> {
                     }
                 }
             }
-            child_me.clip = child_me.clip.intersect(clip_box);
+            if child_me.aff.is_id() {
+                child_me.clip = child_me.clip.intersect(clip_box);
+            } else {
+                let prev_len = self.gui.rot_clips.len();
+                let prev_arc = self.gui.rot_clips_arc.clone();
+                let pts = [
+                    child_me.aff.apply(clip_box.left_top()),
+                    child_me.aff.apply(clip_box.right_top()),
+                    child_me.aff.apply(clip_box.right_bottom()),
+                    child_me.aff.apply(clip_box.left_bottom()),
+                ];
+                let center = Pos2::new(
+                    (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25,
+                    (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25,
+                );
+                for k in 0..4 {
+                    let a = pts[k];
+                    let b = pts[(k + 1) % 4];
+                    let (mut nx, mut ny) = (-(b.y - a.y), b.x - a.x);
+                    let len = (nx * nx + ny * ny).sqrt();
+                    if len > 1e-6 {
+                        nx /= len;
+                        ny /= len;
+                        let mut d = -(nx * a.x + ny * a.y);
+                        if nx * center.x + ny * center.y + d < 0.0 {
+                            nx = -nx;
+                            ny = -ny;
+                            d = -d;
+                        }
+                        self.gui.rot_clips.push([nx, ny, d]);
+                    }
+                }
+                self.gui.rot_clips_arc = (!self.gui.rot_clips.is_empty()).then(|| Arc::from(self.gui.rot_clips.as_slice()));
+                rot_clip_restore = Some((prev_len, prev_arc));
+            }
         }
         if scrolling {
             // CanvasSize.Scale multiplies the ScrollingFrame's parent content size.
@@ -3372,9 +3414,15 @@ impl Walk<'_, '_> {
         } else {
             self.children(r, content, child_me);
         }
-        if let Some((saved_items, saved_rec, reads_from, kids_from)) = cg_saved {
+        if let Some((prev_len, prev_arc)) = rot_clip_restore {
+            self.gui.rot_clips.truncate(prev_len);
+            self.gui.rot_clips_arc = prev_arc;
+        }
+        if let Some((saved_items, saved_rec, reads_from, kids_from, saved_rot_clips, saved_rot_arc)) = cg_saved {
             let sub_items = std::mem::replace(&mut self.items, saved_items);
             self.rec = saved_rec;
+            self.gui.rot_clips = saved_rot_clips;
+            self.gui.rot_clips_arc = saved_rot_arc;
             let extra_reads: Vec<(Ref, Ref)> = self.gui.walk_reads[reads_from..]
                 .iter()
                 .map(|&(x, _)| (x, r))
@@ -3833,7 +3881,7 @@ impl Walk<'_, '_> {
         rect: Rect,
         me: &Down,
         ui_stroke: Option<Ref>,
-        fill_grad: Option<GradLut>,
+        fill_grad: Option<Grad>,
         box_rect: Rect,
     ) -> (Option<[f32; 2]>, bool) {
         let d = self.input.doc;
@@ -4254,8 +4302,8 @@ impl Walk<'_, '_> {
                 Some(ring) => {
                     let ring = match stroke_grad {
                         Some(g) => {
-                            let gl = GradLut::new(d, g, box_rect);
-                            recolor_galley(&ring, pos, None, |p, c| gl.tint(p, c))
+                            let gl = Grad::new(d, g, box_rect);
+                            recolor_galley_grad(&ring, pos, &gl)
                         }
                         None => ring,
                     };
@@ -4310,7 +4358,7 @@ impl Walk<'_, '_> {
             }
         }
         let fill = match &fill_grad {
-            Some(gl) => recolor_galley(&galley, pos, None, |p, c| gl.tint(p, c)),
+            Some(gl) => recolor_galley_grad(&galley, pos, gl),
             None => galley.clone(),
         };
         self.push(Shape::Text(TextShape::new(pos, fill, rgba(col, (1.0 - tt) * me.alpha))), &text_down);

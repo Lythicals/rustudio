@@ -586,8 +586,9 @@ pub struct FontFace {
     /// Variable fonts can vary advance widths per axis (HVAR table), so this
     /// must be re-keyed per resolved [`skrifa::instance::Location`].
     advance_width_cache: ahash::HashMap<(char, LocationHash), OrderedFloat<f32>>,
-
     glyph_alloc_cache: ahash::HashMap<GlyphCacheKey, GlyphAllocation>,
+    /// Atlas generation that `glyph_alloc_cache` entries belong to; cleared on overflow.
+    glyph_alloc_atlas_gen: u64,
 }
 
 impl FontFace {
@@ -683,6 +684,7 @@ impl FontFace {
             glyph_id_cache: Default::default(),
             advance_width_cache: Default::default(),
             glyph_alloc_cache: Default::default(),
+            glyph_alloc_atlas_gen: 0,
         })
     }
 
@@ -970,7 +972,11 @@ impl FontFace {
             let alloc = self.glyph_alloc_cache.get(&cache_key).copied().unwrap_or_default();
             return (alloc, h_pos_round);
         }
-
+        let cur_gen = atlas.generation();
+        if self.glyph_alloc_atlas_gen != cur_gen {
+            self.glyph_alloc_cache.clear();
+            self.glyph_alloc_atlas_gen = cur_gen;
+        }
         let hinting_target = self.tweak.hinting_target.into();
         let alloc = *self.glyph_alloc_cache.entry(cache_key).or_insert_with(|| {
             self.font

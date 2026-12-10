@@ -6237,7 +6237,11 @@ fn abs_start(w: &World, chain: &[Ref], root: Option<AbsBox>) -> AbsStart {
             // depends on the view and the device (`AbsMemoKey`), the top
             // bar (forgotten when that moves) and the root's properties
             // (stamped), except a dock widget's, which is drawn.
-            let kept = root.filter(|_| !w.d().class_of(chain[top]).is_some_and(|c| doc::is_a(&c, "PluginGui")));
+            let kept = root.filter(|_| {
+                !w.d()
+                    .class_of(chain[top])
+                    .is_some_and(|c| doc::is_a(&c, "PluginGui") || c.as_str() == "BillboardGui")
+            });
             let b = kept.unwrap_or_else(|| {
                 let (pos, size) = gui_rect(w, chain[top], 0);
                 AbsBox { pos, size, rot: 0.0 }
@@ -7523,14 +7527,20 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
                 Some(Variant::Vector2(v)) => ([0.0, 0.0], [v.x, v.y]),
                 _ => ([0.0, 0.0], [800.0, 600.0]),
             },
-            // A BillboardGui not drawn yet: its canvas is its Size in pixels
-            // (the stud-scaled part needs the camera; the screen stands in).
-            "BillboardGui" => match d.prop(r, "Size") {
-                Some(Variant::UDim2(u)) if u.x.scale == 0.0 && u.y.scale == 0.0 => {
-                    ([0.0, 0.0], [u.x.offset as f32, u.y.offset as f32])
+            // A BillboardGui's canvas comes from its drawn camera projection
+            // once rendered; before first draw, use pixel Size or screen.
+            "BillboardGui" => {
+                if let Some(b) = w.input.gui_layout.get(&r) {
+                    (b.pos, b.size)
+                } else {
+                    match d.prop(r, "Size") {
+                        Some(Variant::UDim2(u)) if u.x.scale == 0.0 && u.y.scale == 0.0 => {
+                            ([0.0, 0.0], [u.x.offset as f32, u.y.offset as f32])
+                        }
+                        _ => ([0.0, 0.0], screen),
+                    }
                 }
-                _ => ([0.0, 0.0], screen),
-            },
+            }
             _ => ([0.0, 0.0], screen),
         };
     }
@@ -13840,4 +13850,60 @@ pub(crate) fn script_tool_move(lua: &Lua, tool: Ref, new_parent: Ref) -> mlua::R
     }
     let to_backpack = d.class_of(new_parent).is_some_and(|k| k == "Backpack");
     Ok(humanoid_of(old).filter(|_| to_backpack).map(|h| (h, None)))
+}
+
+#[cfg(test)]
+mod billboard_layout_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::types::{UDim, UDim2};
+
+    #[test]
+    fn billboard_gui_rect_uses_drawn_layout_on_descendant_dirty() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let bb = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("BillboardGui").with_property(
+                "Size",
+                UDim2::new(UDim::new(9.4, 0), UDim::new(7.59, 0)),
+            ),
+        );
+        let child = doc.dom.insert(
+            bb,
+            InstanceBuilder::new("Frame").with_property(
+                "Size",
+                UDim2::new(UDim::new(1.0, 0), UDim::new(0.25, 0)),
+            ),
+        );
+        let scale = doc.dom.insert(
+            child,
+            InstanceBuilder::new("UIScale").with_property("Scale", 1.4f32),
+        );
+        let mut w = World::new(doc, RunMode::Run);
+        w.input.device.screen = [1280.0, 720.0];
+        w.input.gui_layout.insert(
+            bb,
+            crate::gui::GuiBox {
+                pos: [500.0, 300.0],
+                size: [150.0, 120.0],
+                rot: 0.0,
+                text: None,
+                text_fits: true,
+                canvas_fit: None,
+                canvas: None,
+                window: None,
+            },
+        );
+        // Simulate UIScale.Scale mutating on hit, marking ancestors layout_dirty.
+        w.layout_dirty.insert(scale);
+        w.layout_dirty.insert(child);
+        w.layout_dirty.insert(bb);
+        let b = abs_now(&mut w, child);
+        assert!(
+            (b.size[0] - 210.0).abs() < 0.5 && (b.size[1] - 42.0).abs() < 0.5,
+            "expected child sized against drawn BillboardGui [150, 120] * 1.4 = [210, 42], got {:?}",
+            b.size
+        );
+    }
 }
