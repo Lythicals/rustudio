@@ -4217,6 +4217,8 @@ pub struct Renderer {
     /// frame's listing (written only when it changes).
     light_cells_buf: wgpu::Buffer,
     light_cells: Vec<u32>,
+    light_cells_prev: Vec<u32>,
+    light_cells_key: Option<([i32; 3], [i32; 3], usize, u64)>,
     /// The depth map the sun's cascades are drawn into, one at a time.
     shadow_view: wgpu::TextureView,
     /// The sun's shadow cascades: the atlas the shaders read (sun_shadow.rs).
@@ -4404,6 +4406,14 @@ struct CullScratch {
     /// for `dyn_occ_boxes`.
     dyn_occ_key: (u64, u64, u64, usize),
     dyn_occ_boxes: Vec<crate::occlusion::OccluderBox>,
+    /// Per-cell visibility state for `r_static_cull`: 0 = culled, 1 = fully inside+visible, 2 = partial.
+    cell_cull: Vec<u8>,
+    /// Per-cell frustum visibility cache for `r_sun_encode` cascades.
+    sun_cell_vis: Vec<bool>,
+    /// Reused visible static batch ranges for the current frame.
+    static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize)>,
+    /// Cache key for skipping redundant `OcclusionBuffer::build` when camera and occluders are unchanged.
+    occ_build_key: Option<([u32; 16], [u32; 3], u32, bool, (u64, u64, u64, usize))>,
 }
 
 impl Renderer {
@@ -5279,6 +5289,8 @@ impl Renderer {
             lights_buf,
             light_cells_buf,
             light_cells: Vec::new(),
+            light_cells_prev: Vec::new(),
+            light_cells_key: None,
             shadow_view,
             sun,
             clouds: [None, None, None],
@@ -7685,6 +7697,7 @@ impl Renderer {
         std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
         self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
         self.cull_scratch.dyn_occ_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
+        self.cull_scratch.occ_build_key = None;
     }
 
     /// Restores the Main window's render target and 3D scene after rendering `slot`.
@@ -7704,6 +7717,7 @@ impl Renderer {
                 std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
                 self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
                 self.cull_scratch.dyn_occ_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
+                self.cull_scratch.occ_build_key = None;
             }
         }
     }
@@ -8108,57 +8122,102 @@ impl Renderer {
         if !off.occlusion {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
             let dyn_key = (self.items_generation, self.static_gen, self.mesh_gen, self.dyn_occluders.len());
-            if self.cull_scratch.dyn_occ_key != dyn_key {
-                self.cull_scratch.dyn_occ_key = dyn_key;
-                self.cull_scratch.dyn_occ_boxes.clear();
-                for r in &self.dyn_occluders {
-                    let Some(item) = self.items.get(r) else { continue };
-                    for d in &item.draws {
-                        if !shows(d) || pass_of(d) != Some(Pass::Opaque) || d.alpha < 0.999 {
-                            continue;
-                        }
-                        let mslot = mesh_slot(d);
-                        let Some(m) = self.meshes.get(mslot) else { continue };
-                        if m.storage || m.cull == Some(false) {
-                            continue;
-                        }
-                        let Some((olo, ohi)) = m.occluder else { continue };
-                        let raw = to_raw(d, item.bias);
-                        if !raw_is_solid_occluder(&raw) {
-                            continue;
-                        }
-                        if let Some(ob) = crate::occlusion::OccluderBox::from_part(
-                            u32::MAX,
-                            raw.r0,
-                            raw.r1,
-                            raw.r2,
-                            [raw.size[0], raw.size[1], raw.size[2]],
-                            olo,
-                            ohi,
-                        ) {
-                            self.cull_scratch.dyn_occ_boxes.push(ob);
+            let occ_key = (
+                vp_rel.to_cols_array().map(f32::to_bits),
+                [cam.x.to_bits(), cam.y.to_bits(), cam.z.to_bits()],
+                draw_distance.to_bits(),
+                off.frustum,
+                dyn_key,
+            );
+            if self.cull_scratch.occ_build_key != Some(occ_key) {
+                self.cull_scratch.occ_build_key = Some(occ_key);
+                if self.cull_scratch.dyn_occ_key != dyn_key {
+                    self.cull_scratch.dyn_occ_key = dyn_key;
+                    self.cull_scratch.dyn_occ_boxes.clear();
+                    for r in &self.dyn_occluders {
+                        let Some(item) = self.items.get(r) else { continue };
+                        for d in &item.draws {
+                            if !shows(d) || pass_of(d) != Some(Pass::Opaque) || d.alpha < 0.999 {
+                                continue;
+                            }
+                            let mslot = mesh_slot(d);
+                            let Some(m) = self.meshes.get(mslot) else { continue };
+                            if m.storage || m.cull == Some(false) {
+                                continue;
+                            }
+                            let Some((olo, ohi)) = m.occluder else { continue };
+                            let raw = to_raw(d, item.bias);
+                            if !raw_is_solid_occluder(&raw) {
+                                continue;
+                            }
+                            if let Some(ob) = crate::occlusion::OccluderBox::from_part(
+                                u32::MAX,
+                                raw.r0,
+                                raw.r1,
+                                raw.r2,
+                                [raw.size[0], raw.size[1], raw.size[2]],
+                                olo,
+                                ohi,
+                            ) {
+                                self.cull_scratch.dyn_occ_boxes.push(ob);
+                            }
                         }
                     }
                 }
+                let st_raw = &self.st.raw;
+                self.occlusion.build(
+                    vp_rel,
+                    cam,
+                    &planes,
+                    draw_distance,
+                    &self.st.occluders,
+                    &self.st.occluder_cells,
+                    |slot| st_raw.get(slot as usize).is_some_and(raw_is_solid_occluder),
+                    &self.cull_scratch.dyn_occ_boxes,
+                );
             }
-            let st_raw = &self.st.raw;
-            self.occlusion.build(
-                vp_rel,
-                cam,
-                &planes,
-                draw_distance,
-                &self.st.occluders,
-                &self.st.occluder_cells,
-                |slot| st_raw.get(slot as usize).is_some_and(raw_is_solid_occluder),
-                &self.cull_scratch.dyn_occ_boxes,
-            );
         } else {
+            self.cull_scratch.occ_build_key = None;
             self.occlusion.build(vp_rel, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
         }
 
         let r_scope = rustudio_core::bench::scope("r_static_cull");
         // Static batches: frustum + occlusion test per cell, then trim the smallest parts.
-        let mut static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize)> = Vec::new();
+        // Pre-classify each spatial cell once so occluded or out-of-frustum
+        // cells skip all their batches in O(1), and fully-visible cells skip
+        // per-batch frustum/occlusion tests.
+        let mut cell_cull = std::mem::take(&mut self.cull_scratch.cell_cull);
+        cell_cull.clear();
+        cell_cull.reserve(self.st.cells.list.len());
+        let draw_dist_sq = draw_distance * draw_distance;
+        for cell in &self.st.cells.list {
+            let state = match cell.bounds {
+                None => 0u8,
+                Some((clo, chi)) => {
+                    if !box_visible_rel(&planes, cam, clo, chi) || box_distance(cam, clo, chi) > draw_distance {
+                        0u8
+                    } else {
+                        let occ = self.occlusion.test_aabb(clo, chi);
+                        if occ == crate::occlusion::Visibility::Occluded {
+                            0u8
+                        } else if occ == crate::occlusion::Visibility::Visible
+                            && box_inside_rel(&planes, cam, clo, chi)
+                            && (frame.quality.is_none() || {
+                                let far = (cam - clo).abs().max((cam - chi).abs());
+                                far.length_squared() <= draw_dist_sq
+                            })
+                        {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    }
+                }
+            };
+            cell_cull.push(state);
+        }
+        let mut static_ranges = std::mem::take(&mut self.cull_scratch.static_ranges);
+        static_ranges.clear();
         let mut push_range = |pass, key, start, end| {
             let lod = scene_lod(key, &self.st.raw[start as usize..end as usize]);
             match static_ranges.last_mut() {
@@ -8167,20 +8226,35 @@ impl Renderer {
             }
         };
         for b in &self.st.batches {
-            if !box_visible_rel(&planes, cam, b.lo, b.hi) {
+            let cstate = cell_cull.get(b.cell as usize).copied().unwrap_or(2);
+            if cstate == 0 {
                 stats.culled_batches += 1;
                 continue;
             }
-            let distance = box_distance(cam, b.lo, b.hi);
-            if distance > draw_distance {
-                stats.culled_batches += 1;
-                continue;
-            }
-            let occ_vis = self.occlusion.test_aabb(b.lo, b.hi);
-            if occ_vis == crate::occlusion::Visibility::Occluded {
-                stats.culled_batches += 1;
-                continue;
-            }
+            let (distance, occ_vis, straddles_frustum, straddles_dist) = if cstate == 1 {
+                (box_distance(cam, b.lo, b.hi), crate::occlusion::Visibility::Visible, false, false)
+            } else {
+                if !box_visible_rel(&planes, cam, b.lo, b.hi) {
+                    stats.culled_batches += 1;
+                    continue;
+                }
+                let distance = box_distance(cam, b.lo, b.hi);
+                if distance > draw_distance {
+                    stats.culled_batches += 1;
+                    continue;
+                }
+                let occ_vis = self.occlusion.test_aabb(b.lo, b.hi);
+                if occ_vis == crate::occlusion::Visibility::Occluded {
+                    stats.culled_batches += 1;
+                    continue;
+                }
+                let straddles_frustum = !box_inside_rel(&planes, cam, b.lo, b.hi);
+                let straddles_dist = frame.quality.is_some() && {
+                    let far = (cam - b.lo).abs().max((cam - b.hi).abs());
+                    far.length_squared() > draw_dist_sq
+                };
+                (distance, occ_vis, straddles_frustum, straddles_dist)
+            };
             let r_min = lod_k * distance;
             let radii = &self.st.radii[b.start as usize..(b.start + b.count) as usize];
             let n = radii.partition_point(|r| *r >= r_min) as u32;
@@ -8188,13 +8262,9 @@ impl Renderer {
             if n == 0 {
                 continue;
             }
-            let straddles_frustum = !box_inside_rel(&planes, cam, b.lo, b.hi);
-            let straddles_dist = frame.quality.is_some() && {
-                let far = (cam - b.lo).abs().max((cam - b.hi).abs());
-                far.length_squared() > draw_distance * draw_distance
-            };
             let tris_per_inst = self.meshes.get(b.key.0).map_or(0, |m| m.count / 3);
-            let per_inst_occ = occ_vis == crate::occlusion::Visibility::Partial && tris_per_inst >= 2000;
+            let per_inst_occ = occ_vis == crate::occlusion::Visibility::Partial
+                && (tris_per_inst >= 200 || n.saturating_mul(tris_per_inst) >= 600);
             let has_hidden = self.st.cells.list[b.cell as usize].hidden > 0;
             if straddles_frustum || straddles_dist || per_inst_occ || has_hidden {
                 let mut run_start = u32::MAX;
@@ -8236,6 +8306,7 @@ impl Renderer {
             }
             push_range(b.pass, b.key, b.start, b.start + n);
         }
+        self.cull_scratch.cell_cull = cell_cull;
 
         drop(r_scope);
         let r_scope = rustudio_core::bench::scope("r_per_frame_cull");
@@ -8353,12 +8424,17 @@ impl Renderer {
                 }
             }
         }
+        let occ_active = self.occlusion.is_active();
         for &(r, b_center, b_rad, b_flags) in &scratch.per_frame_bounds {
             let in_view = sphere_visible_rel(&planes, cam, b_center, b_rad);
             let dist = (b_center - cam).length();
-            if !in_view || dist - b_rad > draw_distance || b_rad < lod_k * (dist - b_rad).max(0.0) {
+            let occluded_whole = in_view
+                && occ_active
+                && (b_flags & 2) == 0
+                && self.occlusion.is_occluded(b_center - Vec3::splat(b_rad), b_center + Vec3::splat(b_rad));
+            if !in_view || occluded_whole || dist - b_rad > draw_distance || b_rad < lod_k * (dist - b_rad).max(0.0) {
                 if (b_flags & 2) == 0 && !(any_shadow && (b_flags & 1) != 0 && casts_into(b_center, b_rad)) {
-                    stats.lod_skipped += usize::from(in_view);
+                    stats.lod_skipped += usize::from(in_view && !occluded_whole);
                     continue;
                 }
             }
@@ -8374,10 +8450,15 @@ impl Renderer {
                 if !shows(d) {
                     continue;
                 }
-                let in_view = sphere_visible_rel(&planes, cam, d.xf.pos, rad);
+                let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, d.xf.pos, rad);
                 let dist = (d.xf.pos - cam).length();
-                if !in_view || dist - rad > draw_distance || rad < lod_k * (dist - rad).max(0.0) {
-                    stats.lod_skipped += usize::from(in_view);
+                let occluded_draw = in_view
+                    && occ_active
+                    && (b_flags & 2) == 0
+                    && d.material != 5.0
+                    && self.occlusion.is_occluded(d.xf.pos - Vec3::splat(rad), d.xf.pos + Vec3::splat(rad));
+                if !in_view || occluded_draw || dist - rad > draw_distance || rad < lod_k * (dist - rad).max(0.0) {
+                    stats.lod_skipped += usize::from(in_view && !occluded_draw);
                     let pass = pass_of(d);
                     if any_shadow && d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
                         // (a skinned mesh's vertices can leave its box: kept)
@@ -8568,14 +8649,32 @@ impl Renderer {
         // The lights per world cell around the camera (light_cells.rs).
         {
             let _cells_scope = rustudio_core::bench::scope("r_light_cells");
-            let mut cells = std::mem::take(&mut self.light_cells);
-            let before = cells.clone();
             let cam = frame.globals.cam_pos;
-            crate::light_cells::build(&frame.lights[..n_lights], [cam[0], cam[1], cam[2]], &mut cells);
-            if cells != before {
-                queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(&cells));
+            let c0 = [
+                (cam[0] / rustudio_core::mech::LIGHT_CELL_STUDS).floor() as i32,
+                (cam[1] / rustudio_core::mech::LIGHT_CELL_STUDS).floor() as i32,
+                (cam[2] / rustudio_core::mech::LIGHT_CELL_STUDS).floor() as i32,
+            ];
+            let c1 = [
+                (cam[0] / rustudio_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
+                (cam[1] / rustudio_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
+                (cam[2] / rustudio_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
+            ];
+            let lights_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                bytemuck::cast_slice::<LightRaw, u8>(&frame.lights[..n_lights]).hash(&mut h);
+                h.finish()
+            };
+            let key = (c0, c1, n_lights, lights_hash);
+            if self.light_cells_key != Some(key) {
+                self.light_cells_key = Some(key);
+                std::mem::swap(&mut self.light_cells, &mut self.light_cells_prev);
+                crate::light_cells::build(&frame.lights[..n_lights], [cam[0], cam[1], cam[2]], &mut self.light_cells);
+                if self.light_cells != self.light_cells_prev {
+                    queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(&self.light_cells));
+                }
             }
-            self.light_cells = cells;
         }
 
         // The sun's shadow cascades (sun_shadow.rs): which to redraw.
@@ -8768,8 +8867,17 @@ impl Renderer {
             // while the camera moves inside a snap step and SunCache keeps
             // them; at High and Medium the camera, as before.
             let trim_from = if ci > 0 && low_detail { cascade.centre } else { cam };
+            scratch.sun_cell_vis.clear();
+            scratch.sun_cell_vis.reserve(self.st.cells.list.len());
+            for cell in &self.st.cells.list {
+                scratch.sun_cell_vis.push(
+                    cell.bounds.is_some_and(|(lo, hi)| box_visible_rel(&sp, c_origin, lo, hi)),
+                );
+            }
             for b in self.st.batches.iter().filter(|b| b.pass == Pass::Opaque || b.pass == Pass::Cutout) {
-                if !box_visible_rel(&sp, c_origin, b.lo, b.hi) {
+                if !scratch.sun_cell_vis.get(b.cell as usize).copied().unwrap_or(true)
+                    || !box_visible_rel(&sp, c_origin, b.lo, b.hi)
+                {
                     continue;
                 }
                 let r_min = lod_k * box_distance(trim_from, b.lo, b.hi) * rustudio_core::mech::SHADOW_LOD_SCALE;
@@ -9564,14 +9672,18 @@ impl Renderer {
                         unbind();
                         pass.set_vertex_buffer(1, self.static_buf.slice(..));
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Opaque) {
-                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi) {
+                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi)
+                                || box_distance(centre, b.lo, b.hi) > env_probe_gpu::FAR
+                            {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_opaque(device) } else { pv.linear_opaque_two_sided(device) });
                             draw_uncounted(&mut pass, b.key, b.start..b.start + b.count, 0);
                         }
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Cutout) {
-                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi) {
+                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi)
+                                || box_distance(centre, b.lo, b.hi) > env_probe_gpu::FAR
+                            {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
@@ -10183,6 +10295,7 @@ impl Renderer {
         // (`draw_world_gui`): `finish_frame` records it once, after them.
         self.post_due = true;
         self.probe.flush(queue);
+        scratch.static_ranges = static_ranges;
         self.cull_scratch = scratch;
         // Prepare ends here: the render thread finishes (encodes) these
         // passes while this thread goes on with the frame, and submits them
