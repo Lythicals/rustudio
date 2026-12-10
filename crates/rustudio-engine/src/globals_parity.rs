@@ -375,9 +375,24 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
 
     // Studio's debug and utf8 extras.
     let debug: Table = g.raw_get("debug")?;
-    for n in ["dumpcodesize", "dumpheap", "dumprefs", "loadmodule", "tracerefs"] {
-        if debug.raw_get::<Value>(n)?.is_nil() {
-            debug.raw_set(n, named_c(lua, n, noop)?)?;
+    if debug.raw_get::<Value>("loadmodule")?.is_nil() {
+        debug.raw_set("loadmodule", named_c(lua, "loadmodule", noop)?)?;
+    }
+    for (name, refusal) in [
+        ("dumpcodesize", "dumpcodesize can only be called from CommandBar"),
+        ("dumpheap", "debug.dumpheap is not enabled."),
+        ("dumprefs", "debug.dumprefs is not enabled."),
+        ("tracerefs", "debug.tracerefs is not enabled."),
+    ] {
+        if debug.raw_get::<Value>(name)?.is_nil() {
+            let inner = lua.create_function(move |lua, ()| {
+                use crate::runtime::security;
+                if name == "dumpcodesize" && security::current(lua) == security::COMMAND {
+                    return Ok(());
+                }
+                Err(mlua::Error::RuntimeError(refusal.to_owned()))
+            })?;
+            debug.raw_set(name, crate::cmeta::wrap(lua, inner, false)?)?;
         }
     }
     let category = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
@@ -1049,5 +1064,48 @@ mod tests {
             &[("Wrapper", wrapper), ("Inner", inner), ("Core", core)],
         );
         expect(&out, &["DONE true/Workspace/true/true"]);
+    }
+
+    #[test]
+    fn task_phase_changes_require_an_actor_ancestor() {
+        let src = r#"
+            print(pcall(task.synchronize))
+            print(pcall(task.desynchronize))
+            local actor = Instance.new("Actor", script.Parent)
+            script.Parent = Instance.new("Folder", actor)
+            print("in Actor", pcall(task.desynchronize))
+            print("in Actor", pcall(task.synchronize))
+        "#;
+        for side in [Side::Server, Side::Client] {
+            assert_eq!(
+                run(side, &[("T", src)], &[]),
+                [
+                    "false task.synchronize() may only be called from a script that is a descendant of an Actor",
+                    "false task.desynchronize() may only be called from a script that is a descendant of an Actor",
+                    "in Actor true",
+                    "in Actor true",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn debug_dump_hooks_refuse_game_scripts() {
+        let src = r#"
+            for _, name in {"dumpcodesize", "dumpheap", "dumprefs", "tracerefs"} do
+                print(pcall(debug[name]))
+            end
+        "#;
+        for side in [Side::Server, Side::Client] {
+            assert_eq!(
+                run(side, &[("T", src)], &[]),
+                [
+                    "false dumpcodesize can only be called from CommandBar",
+                    "false debug.dumpheap is not enabled.",
+                    "false debug.dumprefs is not enabled.",
+                    "false debug.tracerefs is not enabled.",
+                ]
+            );
+        }
     }
 }

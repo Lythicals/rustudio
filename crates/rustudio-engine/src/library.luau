@@ -474,9 +474,19 @@ function M.SendMessage(self, topic, ...)
         end
     end)
 end
--- (Named: Studio's read "synchronize"/"desynchronize" in debug.info.)
-if not task.synchronize then function task.synchronize() end end
-if not task.desynchronize then function task.desynchronize() end end
+-- The phase transition itself remains serial in the single VM, but calling
+-- either operation requires an Actor ancestor, matching Studio.
+local function check_actor(caller, operation)
+    if typeof(caller) ~= "Instance" or not M.GetActor(caller) then
+        error("task." .. operation .. "() may only be called from a script that is a descendant of an Actor", 0)
+    end
+end
+function task.synchronize()
+    check_actor(__rs_caller_script(), "synchronize")
+end
+function task.desynchronize()
+    check_actor(__rs_caller_script(), "desynchronize")
+end
 
 ------------------------------------------------------------ AnimationTrack
 -- Tracks play KeyframeSequences (registered with KeyframeSequenceProvider,
