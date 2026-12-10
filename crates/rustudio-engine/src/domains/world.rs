@@ -161,6 +161,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetButton", "Controller"),
     ("getButton", "Controller"),
     ("UnbindButton", "Controller"),
+    ("GetExtents", "ControllerPartSensor"),
     ("ApplySpecificImpulse", "SkateboardPlatform"),
     ("AddBoolField", "ControlState"),
     ("AddCFrameField", "ControlState"),
@@ -191,6 +192,13 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("Equipped", "SkateboardPlatform"),
     ("equipped", "SkateboardPlatform"),
     ("GridBackendReloadRequired", "Terrain"),
+    // world_drag.rs (server) and rustudio-player's play_drag.rs (client):
+    // a press, each cursor move, the release.
+    ("DragStart", "DragDetector"),
+    ("DragContinue", "DragDetector"),
+    ("DragEnd", "DragDetector"),
+    // world_misc.rs `flag_captured`, from the server's touches.
+    ("FlagCaptured", "FlagStand"),
 ];
 
 pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
