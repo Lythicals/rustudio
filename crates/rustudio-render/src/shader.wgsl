@@ -1211,12 +1211,11 @@ fn local_light(l: Light, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         if (kind > 1.5 && l.dir.w >= 0.9999) {
             cone = smoothstep(0.998, 0.9999, c);
         } else {
-            cone = clamp((c - l.dir.w) / max(1.0 - l.dir.w, 1e-3), 0.0, 1.0);
+            cone = clamp((c - l.dir.w) / max(1.0 - l.dir.w, 1e-6), 0.0, 1.0);
         }
-        k *= cone * cone;
+        k *= select(cone * cone, 1.0, l.dir.w == 0.0);
         if (kind > 1.5) {
             // Surface lights shine from the whole face: wrapped by its size.
-            k *= step(0.0, c);
             ndl = clamp(dot(n, dir) + sqrt(l.extra.x * l.extra.y) / max(d, 1e-3), 0.0, 1.0);
         }
     }
@@ -2332,10 +2331,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let nv = max(dot(n, v), 1e-4);
         let fade = clamp(1.0 - length(g.cam_pos.xyz - in_world) * ENV_SPEC_FADE, 0.0, 1.0);
         let sS = select(0.0, g.sky_grad[1].w * fade, spec_pred(32u, g.env_spec.z > 0.5));
-        // DefaultUnifiedFlatOpaqueVS decodes the flat material's gloss
-        // byte to perceptual roughness. SmoothPlastic's highlight matches
-        // byte 36 in the controlled panel captures.
-        let smooth_plastic_rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * inverseSqrt(36.0 * 0.17453);
+        // SmoothPlastic perceptual roughness from its material table gloss byte
+        // (0.089 + 0.911 * 61 / 256, injected from matpack in render.rs).
+        let smooth_plastic_rough = SMOOTH_PLASTIC_ROUGHNESS;
         let flat_rough = select(g.env_spec.y, smooth_plastic_rough, kind == 2.0);
         let rough = select(flat_rough, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * mat_rough, mat_rough >= 0.0);
         // Reflectance: Studio draws such parts with PlasticReflectionFS: the
@@ -3297,14 +3295,19 @@ struct ShadowCutoutOut {
     @location(1) alpha: f32,
 };
 
+// Whether an instance stays out of the sun's shadow: CastShadow false
+// (render.rs NO_SHADOW_BIT), or part alpha below SHADOW_CASTER_MIN_ALPHA.
+fn no_sun_cast(v: PartIn) -> bool {
+    return ((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u || v.color.a < SHADOW_CASTER_MIN_ALPHA;
+}
+
 @vertex
 fn vs_shadow(v: PartIn) -> ShadowOut {
     var o: ShadowOut;
     o.clip = sunp.vp * vec4<f32>(part_rel(v, sunp.centre.xyz), 1.0);
     o.clip.z = max(o.clip.z, 0.0);
-    // CastShadow false (render.rs NO_SHADOW_BIT): outside the clip box,
-    // so the part casts nothing.
-    if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
+    // Not a caster: outside the clip box, so the part casts nothing.
+    if (no_sun_cast(v)) {
         o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     return o;
@@ -3316,7 +3319,7 @@ fn vs_shadow_cutout(v: PartIn) -> ShadowCutoutOut {
     o.clip = sunp.vp * vec4<f32>(part_rel(v, sunp.centre.xyz), 1.0);
     o.clip.z = max(o.clip.z, 0.0);
     o.uv = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
-    o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5);
+    o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5) * v.color.a;
     if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
         o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
@@ -3325,8 +3328,8 @@ fn vs_shadow_cutout(v: PartIn) -> ShadowCutoutOut {
 
 @fragment
 fn fs_shadow_cutout(i: ShadowCutoutOut) {
-    // Studio DefaultSurfaceAppearanceDitheredDepthFS: discard below 0.5 alpha.
-    if (textureSample(shadow_tex, shadow_tex_sampler, i.uv).a * i.alpha < 0.5) {
+    // Discard where texture alpha * part alpha < SHADOW_CASTER_MIN_ALPHA.
+    if (textureSample(shadow_tex, shadow_tex_sampler, i.uv).a * i.alpha < SHADOW_CASTER_MIN_ALPHA) {
         discard;
     }
 }

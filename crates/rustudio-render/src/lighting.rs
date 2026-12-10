@@ -77,6 +77,22 @@ pub fn tone_curve_on(d: &Document) -> bool {
     saved_technology(d).is_some_and(|t| !mech::TECHNOLOGY_NO_TONE_CURVE.contains(&t))
 }
 
+/// A PointLight / SpotLight / SurfaceLight's Brightness clamped to
+/// `[0, LIGHT_MAX_BRIGHTNESS]`.
+fn light_brightness(v: Option<Variant>) -> f32 {
+    f32_of(v).unwrap_or(1.0).clamp(0.0, mech::LIGHT_MAX_BRIGHTNESS)
+}
+
+/// A Realistic light's linearised colour before Brightness: `Color^2.2` on the
+/// float channels directly (no rounding to u8, and negative channels clamped to 0).
+fn light_unit_color(v: Option<Variant>) -> Vec3 {
+    let c = match v {
+        Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
+        v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
+    };
+    c.max(Vec3::ZERO).powf(2.2)
+}
+
 /// Studio's linearisation: a colour channel squared (gamma 2.0).
 pub fn sq(c: [u8; 3]) -> Vec3 {
     let f = |v: u8| (v as f32 / 255.0).powi(2);
@@ -818,7 +834,7 @@ impl LightCache {
                             if self.set.contains(&r) {
                                 if name == "Brightness" {
                                     if let Some(Some(light)) = self.records.get_mut(&r) {
-                                        light.set_brightness(f32_of(d.prop_key(r, name)).unwrap_or(1.0));
+                                        light.set_brightness(light_brightness(d.prop_key(r, name)));
                                     }
                                 } else {
                                     self.records.remove(&r);
@@ -1019,12 +1035,31 @@ fn appearance_only(name: &str) -> bool {
     )
 }
 
+/// Packed cone cosine for a SpotLight / SurfaceLight: `cos(Angle / 2)`,
+/// clamped to `[LIGHT_CONE_COS_MIN, LIGHT_CONE_COS_MAX]` so Angle 180° stays
+/// a front-hemisphere cone rather than `0.0` (which marks omnidirectional point lights).
+pub fn cone_cos(angle_deg: f32) -> f32 {
+    (angle_deg.to_radians() * 0.5)
+        .cos()
+        .clamp(mech::LIGHT_CONE_COS_MIN, mech::LIGHT_CONE_COS_MAX)
+}
+
+/// CPU mirror of `shader.wgsl` `local_light`'s cone term: `c` is the cosine of
+/// the angle off the light's axis.
+pub fn spot_cone(c: f32, cos_cut: f32) -> f32 {
+    if cos_cut == 0.0 {
+        return 1.0;
+    }
+    let t = ((c - cos_cut) / (1.0 - cos_cut).max(1e-6)).clamp(0.0, 1.0);
+    t * t
+}
+
 fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
     let Some(class) = d.class_of(l) else { return None };
     if !boolp(d, l, "Enabled", true) {
         return None;
     }
-    let brightness = f32_of(d.prop(l, "Brightness")).unwrap_or(1.0);
+    let brightness = light_brightness(d.prop(l, "Brightness"));
     let range = f32_of(d.prop(l, "Range"))
         .unwrap_or(8.0)
         .clamp(0.0, mech::LIGHT_MAX_RANGE);
@@ -1054,20 +1089,18 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
         return None;
     };
     let source_color = d.prop(l, "Color");
-    let rgb = color_of(source_color.clone()).unwrap_or([255, 255, 255]);
-    // Realistic (Future): Studio's light record holds Color^2.2 ×
-    // Brightness (read from its light buffer to 4 digits).
+    // Realistic (Future): light record holds Color^2.2 × Brightness on float channels.
     let unit_color = if soft {
         // Studio: round(Color * 256), saturate to a byte,
         // then square byte/255 before accumulating voxel radiance.
         let c = match source_color {
             Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
-            _ => Vec3::from_array(rgb.map(|v| v as f32 / 255.0)),
+            v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
         };
         let c = (c * 256.0).round().clamp(Vec3::ZERO, Vec3::splat(255.0)) / 255.0;
         c * c
     } else {
-        (Vec3::new(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32) / 255.0).powf(2.2)
+        light_unit_color(source_color)
     };
     // Face (NormalId): Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5.
     let face = |f: u32| match f {
@@ -1084,7 +1117,9 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
             // coefficients at Studio, full angle in degrees.
             let a = angle * angle;
             1.0 - ((3.8077018e-5 - (2.4119384e-10 - a * 5.733313e-16) * a) * a + 1e-15)
-        } else { (angle.to_radians() * 0.5).cos() }
+        } else {
+            cone_cos(angle)
+        }
     };
     let (kind, dir, cos_cut, centre, half) = match class.as_str() {
         "SpotLight" => {
@@ -1884,5 +1919,74 @@ mod clock_tests {
         // The sun is below the horizon at 02:48, above it at 14:00 (latitude 60).
         assert!(sun_direction(clock_hours(None, Some(Variant::String("02:48:00".into()))), 60.0).y < 0.0);
         assert!(sun_direction(clock_hours(None, None), 60.0).y > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod cone_and_light_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn spot_cone_at_180_179_90_0() {
+        assert_eq!(cone_cos(180.0), mech::LIGHT_CONE_COS_MIN);
+        assert!(near(cone_cos(179.0), 0.0087265));
+        assert!(near(cone_cos(90.0), std::f32::consts::FRAC_1_SQRT_2));
+        assert_eq!(cone_cos(0.0), mech::LIGHT_CONE_COS_MAX);
+        let cases = [
+            (180.0, 1.0, 1.0),
+            (180.0, 0.5, 0.24995),
+            (180.0, 0.0, 0.0),
+            (180.0, -0.5, 0.0),
+            (179.0, 1.0, 1.0),
+            (179.0, 0.5, 0.24563),
+            (179.0, -0.5, 0.0),
+            (90.0, 1.0, 1.0),
+            (90.0, 0.8, 0.10059),
+            (90.0, 0.7, 0.0),
+            (0.0, 1.0, 1.0),
+            (0.0, 0.99995, 0.25),
+            (0.0, 0.9999, 0.0),
+        ];
+        for (angle, c, want) in cases {
+            let got = spot_cone(c, cone_cos(angle));
+            assert!(near(got, want), "Angle {angle}, c {c}: {got} vs {want}");
+        }
+        // A point light's cosine (0) has no cone, front or back.
+        assert_eq!(spot_cone(-1.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn light_brightness_clamps_and_color_stays_float() {
+        assert_eq!(mech::LIGHT_MAX_BRIGHTNESS, 10_000.0);
+        assert_eq!(light_brightness(Some(Variant::Float32(25_000.0))), 10_000.0);
+        assert_eq!(light_brightness(Some(Variant::Float32(-3.0))), 0.0);
+        assert_eq!(light_brightness(Some(Variant::Float32(4.5))), 4.5);
+        assert_eq!(light_brightness(None), 1.0);
+        use rbx_dom_weak::types::{Color3, Color3uint8};
+        let c = light_unit_color(Some(Variant::Color3(Color3::new(0.5021, 2.0, -0.5))));
+        assert!((c.x - 0.5021f32.powf(2.2)).abs() < 1e-6, "no rounding to u8: {c}");
+        assert!((c.y - 2.0f32.powf(2.2)).abs() < 1e-4, "no clamp to 1: {c}");
+        assert_eq!(c.z, 0.0, "negative channels clamp to 0");
+        assert_eq!(
+            light_unit_color(Some(Variant::Color3uint8(Color3uint8::new(255, 0, 255)))),
+            Vec3::new(1.0, 0.0, 1.0)
+        );
+        assert_eq!(light_unit_color(None), Vec3::ONE);
+        // Live Brightness writes go through the same clamp as fresh records.
+        let mut d = Document::new_place();
+        let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
+        let p = d.insert(ws, InstanceBuilder::new("Part"));
+        let l = d.insert(p, InstanceBuilder::new("PointLight").with_property("Brightness", 50_000.0f32));
+        let mut cache = LightCache::default();
+        let fresh = cache.gather(&mut d, &Camera::default(), &|_, _| true, false);
+        assert_eq!(fresh[0].color[0], 10_000.0);
+        d.set_prop_live(l, rbx_dom_weak::ustr("Brightness"), Variant::Float32(20_000.0));
+        let live = cache.gather(&mut d, &Camera::default(), &|_, _| true, false);
+        assert_eq!(live[0].color[0], 10_000.0);
     }
 }
