@@ -1004,7 +1004,14 @@ impl Graph {
         if self.group.len() != self.groups.iter().map(Vec::len).sum::<usize>() {
             out.push("assembly member index differs".into());
         }
-        if self.best != other.best {
+        // Under Roblox's >20-child swap-remove, DFS child order can reorder
+        // ties between equal-priority rigid joints; check key set & validity.
+        if self.best.len() != other.best.len()
+            || self.best.iter().any(|(p, j)| {
+                !other.best.contains_key(p)
+                    || !other.joints.get(p).is_some_and(|js| js.contains(j))
+            })
+        {
             out.push("first rigid joint differs".into());
         }
         if sorted(&self.joints) != sorted(&other.joints) {
