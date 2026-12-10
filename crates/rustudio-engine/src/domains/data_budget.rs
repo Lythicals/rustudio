@@ -85,25 +85,23 @@ pub fn call(lua: &Lua, name: &str, args: &MultiValue) -> Option<mlua::Result<Mul
         return None;
     }
     Some((|| {
-        let parse_req_type = |v: Option<&Value>| -> mlua::Result<crate::ltypes::LEnumItem> {
-            let v = v
-                .filter(|v| !matches!(v, Value::Nil))
-                .ok_or_else(|| error("Argument 1 missing or nil"))?;
-            if let Value::UserData(u) = v {
-                if let Ok(e) = u.borrow::<crate::ltypes::LEnumItem>() {
-                    if e.enum_type != "DataStoreRequestType" {
-                        return Err(error(format!(
-                            "Unable to cast {} to DataStoreRequestType",
-                            e.enum_type
-                        )));
-                    }
-                    return Ok(e.clone());
+        let parse_req_type = |v: &Value| -> mlua::Result<crate::ltypes::LEnumItem> {
+            if let Some(e) = crate::runtime::opt_ud::<crate::ltypes::LEnumItem>(v) {
+                if e.enum_type != "DataStoreRequestType" {
+                    return Err(error(format!(
+                        "Unable to cast {} to DataStoreRequestType",
+                        e.enum_type
+                    )));
                 }
             }
             crate::ltypes::enum_arg(Some(v), "DataStoreRequestType", "GetAsync")
         };
         if name == "GetRequestBudgetForRequestType" {
-            let item = parse_req_type(args.get(1))?;
+            let v = args
+                .get(1)
+                .filter(|v| !matches!(v, Value::Nil))
+                .ok_or_else(|| error("Argument 1 missing or nil"))?;
+            let item = parse_req_type(v)?;
             let i = item.value as usize;
             if i > 16 {
                 return Err(error(
@@ -117,35 +115,38 @@ pub fn call(lua: &Lua, name: &str, args: &MultiValue) -> Option<mlua::Result<Mul
                 b.get(i, players) as i64,
             )]));
         }
-        // Studio binds SetRateLimitForRequestType args right-to-left (3, 2, 1).
-        let parse_int = |index: usize| -> mlua::Result<f32> {
-            match args.get(index) {
-                None | Some(Value::Nil) => Err(error(format!("Argument {index} missing or nil"))),
-                Some(Value::Number(n)) => Ok(n.trunc() as f32),
-                Some(Value::Integer(n)) => Ok(*n as f32),
-                Some(Value::String(s)) => {
-                    let text = s.to_string_lossy();
-                    if let Ok(n) = text.trim().parse::<f64>() {
-                        Ok(n.trunc() as f32)
-                    } else {
-                        Err(error("Unable to cast string to int"))
-                    }
-                }
-                Some(other) => Err(error(format!(
-                    "Unable to cast {} to int",
-                    crate::cmeta::type_name(other)
-                ))),
-            }
-        };
-        let per = parse_int(3)?;
-        let base = parse_int(2)?;
-        let item = parse_req_type(args.get(1))?;
+        // SetRateLimitForRequestType checks arg 3, then arg 2, then arg 1 for nil, then casts.
+        let v3 = args
+            .get(3)
+            .filter(|v| !matches!(v, Value::Nil))
+            .ok_or_else(|| error("Argument 3 missing or nil"))?;
+        let v2 = args
+            .get(2)
+            .filter(|v| !matches!(v, Value::Nil))
+            .ok_or_else(|| error("Argument 2 missing or nil"))?;
+        let v1 = args
+            .get(1)
+            .filter(|v| !matches!(v, Value::Nil))
+            .ok_or_else(|| error("Argument 1 missing or nil"))?;
+        let item = parse_req_type(v1)?;
         let i = item.value as usize;
         if i > 16 {
             return Err(error(
-                "GetRequestBudgetForRequestType: Unknown request type.",
+                "SetRateLimitForRequestType: Unknown request type.",
             ));
         }
+        let cast_int = |v: &Value| -> mlua::Result<f32> {
+            match v {
+                Value::Number(n) => Ok((*n).trunc() as f32),
+                Value::Integer(n) => Ok(*n as f32),
+                _ => Err(error(format!(
+                    "Unable to cast {} to int",
+                    crate::runtime::ext::cast_type_name(v)
+                ))),
+            }
+        };
+        let base = cast_int(v2)?;
+        let per = cast_int(v3)?;
         let (time, players) = context(lua);
         let mut b = lua.app_data_mut::<Budget>().unwrap();
         b.refresh(time, players);

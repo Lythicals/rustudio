@@ -575,6 +575,18 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             return Ok(true);
         }
     }
+    if key == "Transparency" && rustudio_core::doc::is_a(class, "UIBlur") {
+        let n = match value {
+            Value::Integer(i) => Some(*i as f64),
+            Value::Number(n) => Some(*n),
+            _ => None,
+        };
+        if let Some(n) = n {
+            store_prop(lua, r, key, Variant::Float32((n as f32).clamp(0.0, 1.0)))?;
+            lua.remove_app_data::<EditStepCache>();
+            return Ok(true);
+        }
+    }
     if let Some(s) = stored(class, key) {
         let existing = world(lua)?.d().prop(r, key);
         let en = (!s.3.is_empty()).then_some(s.3);
@@ -1316,6 +1328,317 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             }
         })?,
     )?;
+    g.set(
+        "style_f32",
+        lua.create_function(|_, n: f64| Ok((n as f32) as f64))?,
+    )?;
+    // Casts and clamps a StyleRule property value to the target property's Roblox type
+    // (adapted from roblox-engine-emulator src/styles/cast.rs).
+    // Returns (ok, canon_or_err, val):
+    // - (true, canon_key, value) on success
+    // - (false, err_msg, nil) on cast failure (caller logs warning)
+    // - (false, nil, nil) when silently refused / not styleable
+    g.set(
+        "style_cast_prop",
+        lua.create_function(|lua, (inst_v, prop, val): (Value, String, Value)| {
+            let Some(r) = opt_inst(&inst_v) else {
+                return Ok((false, Value::Nil, Value::Nil));
+            };
+            let cls = world(lua)?.d().class_of(r).map(|c| c.to_string()).unwrap_or_default();
+            let Some(canon) = style_prop_target_for(&cls, &prop) else {
+                return Ok((false, Value::Nil, Value::Nil));
+            };
+            let from_name = style_value_type_name(&val);
+            // Legacy Font -> FontFace via font_enum::face_of_enum.
+            if prop == "Font" && canon == "FontFace" {
+                if let Some(e) = opt_ud::<LEnumItem>(&val) {
+                    if e.enum_type == "Font" {
+                        if let Some(face) = crate::font_enum::face_of_enum(e.value) {
+                            return Ok((
+                                true,
+                                Value::String(lua.create_string("FontFace")?),
+                                Value::UserData(lua.create_userdata(LFont(face))?),
+                            ));
+                        }
+                    }
+                }
+                return Ok((
+                    false,
+                    Value::String(lua.create_string("Variant cast failed")?),
+                    Value::Nil,
+                ));
+            }
+            // Legacy BackgroundColor / TextColor must receive BrickColor or Color3.
+            let is_legacy_bc = (prop == "BackgroundColor" && canon == "BackgroundColor3")
+                || (prop == "TextColor" && canon == "TextColor3");
+            if is_legacy_bc
+                && opt_ud::<LColor3>(&val).is_none()
+                && opt_ud::<LBrickColor>(&val).is_none()
+            {
+                return Ok((
+                    false,
+                    Value::String(lua.create_string(format!("Unable to cast {from_name} to BrickColor"))?),
+                    Value::Nil,
+                ));
+            }
+            let (canon_key, vt, en_owned): (&str, VariantType, Option<String>) =
+                if let Some((ck, dt, ro)) = prop_desc(&cls, canon) {
+                    if ro {
+                        return Ok((false, Value::Nil, Value::Nil));
+                    }
+                    match dt {
+                        rbx_reflection::DataType::Value(t) => (ck, t, None),
+                        rbx_reflection::DataType::Enum(e) => (ck, VariantType::Enum, Some(e.to_owned())),
+                        _ => return Ok((false, Value::Nil, Value::Nil)),
+                    }
+                } else if let Some(s) = stored(&cls, canon) {
+                    (s.1, s.2, (!s.3.is_empty()).then(|| s.3.to_string()))
+                } else if cls == "Path2D" {
+                    match canon {
+                        "Closed" | "Visible" => (canon, VariantType::Bool, None),
+                        "Color3" => (canon, VariantType::Color3, None),
+                        "Thickness" => (canon, VariantType::Float32, None),
+                        "ZIndex" => (canon, VariantType::Int32, None),
+                        _ => return Ok((false, Value::Nil, Value::Nil)),
+                    }
+                } else {
+                    return Ok((false, Value::Nil, Value::Nil));
+                };
+            let en = en_owned.as_deref();
+            match vt {
+                VariantType::Float32 | VariantType::Float64 | VariantType::Int32 | VariantType::Int64 => {
+                    let to_name = match vt {
+                        VariantType::Int32 => "int",
+                        VariantType::Int64 => "int64",
+                        VariantType::Float32 => "float",
+                        _ => "double",
+                    };
+                    let num_val = match &val {
+                        Value::Number(n) => Some(*n),
+                        Value::Integer(n) => Some(*n as f64),
+                        Value::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),
+                        Value::String(s) => s.to_str().ok().and_then(|t| style_text_number(&t)),
+                        _ => None,
+                    };
+                    let Some(n) = num_val else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to {to_name}"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    let typed = match vt {
+                        VariantType::Int32 => {
+                            let r = n.round() + 0.0;
+                            if r >= i32::MIN as f64 && r <= i32::MAX as f64 {
+                                r
+                            } else {
+                                i32::MIN as f64
+                            }
+                        }
+                        VariantType::Int64 => {
+                            let r = n.round() + 0.0;
+                            if r.is_finite() && r.abs() < 9.223372036854775808e18 {
+                                r
+                            } else {
+                                0.0
+                            }
+                        }
+                        VariantType::Float32 => (n as f32) as f64,
+                        _ => n,
+                    };
+                    let Some(clamped) = style_apply_number_limit(&cls, canon_key, typed) else {
+                        return Ok((false, Value::Nil, Value::Nil));
+                    };
+                    let out_lua = match vt {
+                        VariantType::Int32 => Value::Number(clamped),
+                        VariantType::Int64 => Value::Number(clamped),
+                        VariantType::Float32 => Value::Number((clamped as f32) as f64),
+                        _ => Value::Number(clamped),
+                    };
+                    return Ok((true, Value::String(lua.create_string(canon_key)?), out_lua));
+                }
+                VariantType::Bool => {
+                    let b = match &val {
+                        Value::Boolean(b) => Some(*b),
+                        Value::Number(n) => Some(*n != 0.0),
+                        Value::Integer(n) => Some(*n != 0),
+                        Value::String(s) => match s.to_str().ok().as_deref() {
+                            Some("true") => Some(true),
+                            Some("false") => Some(false),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(b) = b else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to bool"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    return Ok((true, Value::String(lua.create_string(canon_key)?), Value::Boolean(b)));
+                }
+                VariantType::String => {
+                    let text = match &val {
+                        Value::String(s) => Some(s.to_str()?.to_string()),
+                        Value::Number(n) => Some(style_format_number_text(*n)),
+                        Value::Integer(n) => Some(n.to_string()),
+                        Value::Boolean(b) => Some(if *b { "true" } else { "false" }.to_string()),
+                        _ => {
+                            if let Some(c) = opt_ud::<LColor3>(&val) {
+                                Some(format!(
+                                    "{}, {}, {}",
+                                    style_format_g6(c.0[0] as f64),
+                                    style_format_g6(c.0[1] as f64),
+                                    style_format_g6(c.0[2] as f64),
+                                ))
+                            } else if let Some(e) = opt_ud::<LEnumItem>(&val) {
+                                Some(e.name.clone())
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let Some(s) = text else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to string"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    return Ok((
+                        true,
+                        Value::String(lua.create_string(canon_key)?),
+                        Value::String(lua.create_string(s)?),
+                    ));
+                }
+                VariantType::Color3 => {
+                    let c3 = if let Some(c) = opt_ud::<LColor3>(&val) {
+                        Some(c.0)
+                    } else if let Some(bc) = opt_ud::<LBrickColor>(&val) {
+                        let c = bc.0.to_color3uint8();
+                        Some([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0])
+                    } else {
+                        None
+                    };
+                    let Some(rgb) = c3 else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to Color3"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    return Ok((
+                        true,
+                        Value::String(lua.create_string(canon_key)?),
+                        Value::UserData(lua.create_userdata(LColor3(rgb))?),
+                    ));
+                }
+                VariantType::Enum => {
+                    if let (Some(e), Some(expected_enum)) = (opt_ud::<LEnumItem>(&val), en) {
+                        if e.enum_type == expected_enum {
+                            return Ok((true, Value::String(lua.create_string(canon_key)?), val));
+                        }
+                    }
+                    return Ok((
+                        false,
+                        Value::String(lua.create_string("Variant cast failed")?),
+                        Value::Nil,
+                    ));
+                }
+                VariantType::Vector2 => {
+                    let Some(v) = opt_ud::<LVector2>(&val) else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to Vector2"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    let out_v = if canon_key == "AnchorPoint" && rustudio_core::doc::is_a(&cls, "GuiObject") {
+                        glam::Vec2::new(v.0.x.clamp(0.0, 1.0), v.0.y.clamp(0.0, 1.0))
+                    } else {
+                        v.0
+                    };
+                    return Ok((
+                        true,
+                        Value::String(lua.create_string(canon_key)?),
+                        Value::UserData(lua.create_userdata(LVector2(out_v))?),
+                    ));
+                }
+                VariantType::Content | VariantType::ContentId => {
+                    if let Value::String(s) = &val {
+                        let text = s.to_str()?;
+                        let c = if text.is_empty() {
+                            rbx_dom_weak::types::Content::none()
+                        } else {
+                            rbx_dom_weak::types::Content::from(text.to_string())
+                        };
+                        let out_lua = if vt == VariantType::Content {
+                            Value::UserData(lua.create_userdata(crate::runtime::editable::LContent(c))?)
+                        } else {
+                            Value::String(lua.create_string(text.as_ref())?)
+                        };
+                        return Ok((true, Value::String(lua.create_string(canon_key)?), out_lua));
+                    }
+                    let existing = world(lua)?.d().prop(r, canon_key);
+                    if let Ok(var) = lua_to_variant(canon_key, &val, vt, en, existing.as_ref()) {
+                        let out_lua = variant_to_lua(lua, &var, en)?;
+                        return Ok((true, Value::String(lua.create_string(canon_key)?), out_lua));
+                    }
+                    return Ok((
+                        false,
+                        Value::String(lua.create_string(format!("Unable to cast {from_name} to Content"))?),
+                        Value::Nil,
+                    ));
+                }
+                _ => {
+                    let existing = world(lua)?.d().prop(r, canon_key);
+                    if let Ok(var) = lua_to_variant(canon_key, &val, vt, en, existing.as_ref()) {
+                        let out_lua = variant_to_lua(lua, &var, en)?;
+                        return Ok((true, Value::String(lua.create_string(canon_key)?), out_lua));
+                    }
+                    let to_name = format!("{vt:?}");
+                    return Ok((
+                        false,
+                        Value::String(lua.create_string(format!("Unable to cast {from_name} to {to_name}"))?),
+                        Value::Nil,
+                    ));
+                }
+            }
+        })?,
+    )?;
+    g.set(
+        "style_font_to_enum",
+        lua.create_function(|lua, face_v: Value| {
+            let Some(f) = opt_ud::<LFont>(&face_v) else {
+                return Ok(Value::Nil);
+            };
+            let val = crate::font_enum::enum_of_face(&f.0);
+            variant_to_lua(lua, &Variant::Enum(rbx_dom_weak::types::Enum::from_u32(val)), Some("Font"))
+        })?,
+    )?;
+    g.set(
+        "styled_prop_signal",
+        lua.create_function(|lua, (inst_v, prop): (Value, String)| {
+            let Some(r) = opt_inst(&inst_v) else {
+                return Err(rt_err("GetStyledPropertyChangedSignal: Instance expected"));
+            };
+            let cls = world(lua)?.d().class_of(r).map(|c| c.to_string()).unwrap_or_default();
+            let is_prop = rustudio_core::api::get()
+                .and_then(|a| a.lookup(&cls, &prop))
+                .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
+                || rustudio_core::doc::db()
+                    .classes
+                    .get(cls.as_str())
+                    .is_some_and(|c| c.properties.contains_key(prop.as_str()));
+            if !is_prop {
+                return Err(rt_err(format!("{prop} is not a valid property name.")));
+            }
+            let canon = style_prop_target_for(&cls, &prop).unwrap_or(prop.as_str());
+            signal(lua, r, &format!("StyledProp:{canon}"))
+        })?,
+    )?;
     // The StyleLinks that apply this restyle, as `{ link, sheet, root, covered }`:
     // a link with a StyleSheet, a Parent and in the DataModel. `covered` when
     // another link to the same sheet styles the same root (earlier in the
@@ -1340,7 +1663,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             _ => return None,
                         };
                         let root = inst.parent();
-                        (root.is_some() && d.is_ancestor(dm, link)).then_some((link, sheet, root))
+                        (root.is_some() && d.is_ancestor(dm, link) && d.is_ancestor(dm, sheet))
+                            .then_some((link, sheet, root))
                     })
                     .collect();
                 let mut roots: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<Ref>> = Default::default();
@@ -2057,6 +2381,37 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         .call(g)?;
     m.set("defaults", lua.create_table()?)?;
     lua.set_named_registry_value("rs_gui_input", m)?;
+    // Override Instance:GetStyledPropertyChangedSignal to return dedicated StyledProp signals
+    // (separate from Changed / GetPropertyChangedSignal, matching Studio).
+    let raw_styled_sig = lua.create_function(|lua, args: MultiValue| {
+        let mut it = args.into_iter();
+        let this_v = it.next().unwrap_or(Value::Nil);
+        let prop_v = it.next().unwrap_or(Value::Nil);
+        let Some(r) = opt_inst(&this_v) else {
+            return Err(rt_err("Expected ':' not '.' calling member function GetStyledPropertyChangedSignal"));
+        };
+        let prop = match prop_v {
+            Value::String(s) => s.to_str()?.to_string(),
+            _ => return Err(rt_err("Argument 1 missing or nil")),
+        };
+        let cls = world(lua)?.d().class_of(r).map(|c| c.to_string()).unwrap_or_default();
+        let is_prop = rustudio_core::api::get()
+            .and_then(|a| a.lookup(&cls, &prop))
+            .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
+            || rustudio_core::doc::db()
+                .classes
+                .get(cls.as_str())
+                .is_some_and(|c| c.properties.contains_key(prop.as_str()));
+        if !is_prop {
+            return Err(rt_err(format!("{prop} is not a valid property name.")));
+        }
+        let canon = style_prop_target_for(&cls, &prop).unwrap_or(prop.as_str());
+        signal(lua, r, &format!("StyledProp:{canon}"))
+    })?;
+    let wrapped_styled_sig = crate::cmeta::method(lua, "GetStyledPropertyChangedSignal", Some(raw_styled_sig), None, None)?;
+    if let Some(mut c) = lua.app_data_mut::<Cache>() {
+        c.overrides.insert("GetStyledPropertyChangedSignal", wrapped_styled_sig);
+    }
     Ok(())
 }
 
@@ -2263,15 +2618,32 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
 /// class defaults (a light grey flash on a dark menu). Incremental: costs
 /// next to nothing when nothing styled changed.
 pub fn restyle(lua: &Lua) {
+    restyle_dt(lua, 0.0);
+}
+
+/// Runs one client style pass (stepping running transitions by `dt`, then resolving rules).
+pub fn restyle_dt(lua: &Lua, dt: f64) {
     let Ok(m) = module(lua) else { return };
     let Ok(f) = m.get::<Function>("restyle") else { return };
-    if let Err(e) = f.call::<()>(()) {
+    if let Err(e) = f.call::<()>(dt) {
         if let Ok(mut w) = world(lua) {
             w.output.push((rustudio_core::log::Level::Error, format!("gui_input restyle: {}", error_message(&e))));
         }
     }
 }
 
+
+/// Fires StyledPropertiesChanged and StyledProp:<k> signals deferred from the
+/// client's PreRender style pass right after PreRender callbacks are queued.
+pub fn flush_style_signals(lua: &Lua) {
+    let Ok(m) = module(lua) else { return };
+    let Ok(f) = m.get::<Function>("flush_style_signals") else { return };
+    if let Err(e) = f.call::<()>(()) {
+        if let Ok(mut w) = world(lua) {
+            w.output.push((rustudio_core::log::Level::Error, format!("gui_input flush_style_signals: {}", error_message(&e))));
+        }
+    }
+}
 thread_local! {
     static DISABLE_STUDIO_PROMPT_UI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2422,6 +2794,137 @@ ViewportFrame Active,Ambient,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundCo
         }
     }
     None
+}
+
+fn style_value_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "bool",
+        Value::Number(_) | Value::Integer(_) => "double",
+        Value::String(_) => "string",
+        _ => {
+            if opt_ud::<LEnumItem>(val).is_some() {
+                "token"
+            } else if opt_inst(val).is_some() {
+                "Object"
+            } else if opt_ud::<LUDim>(val).is_some() {
+                "UDim"
+            } else if opt_ud::<LUDim2>(val).is_some() {
+                "UDim2"
+            } else if opt_ud::<LVector2>(val).is_some() {
+                "Vector2"
+            } else if opt_ud::<LVector3>(val).is_some() {
+                "Vector3"
+            } else if opt_ud::<LColor3>(val).is_some() {
+                "Color3"
+            } else if opt_ud::<LBrickColor>(val).is_some() {
+                "BrickColor"
+            } else if opt_ud::<LRect>(val).is_some() {
+                "Rect"
+            } else if opt_ud::<LNumberRange>(val).is_some() {
+                "NumberRange"
+            } else if opt_ud::<LNumberSequence>(val).is_some() {
+                "NumberSequence"
+            } else if opt_ud::<LColorSequence>(val).is_some() {
+                "ColorSequence"
+            } else if opt_ud::<LFont>(val).is_some() {
+                "Font"
+            } else if crate::cmeta::type_name(val) == "Content" {
+                "Content"
+            } else if opt_ud::<LCFrame>(val).is_some() {
+                "CFrame"
+            } else {
+                "Variant"
+            }
+        }
+    }
+}
+
+fn style_text_number(text: &str) -> Option<f64> {
+    let text = text.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    let (neg, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let num = if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()? as f64
+    } else {
+        if digits.is_empty()
+            || !digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+        {
+            return None;
+        }
+        digits.parse::<f64>().ok()?
+    };
+    Some(if neg { -num } else { num })
+}
+
+fn style_apply_number_limit(class: &str, prop: &str, n: f64) -> Option<f64> {
+    use rustudio_core::doc::is_a;
+    match prop {
+        "ImageTransparency"
+            if is_a(class, "ImageLabel")
+                || is_a(class, "ImageButton")
+                || is_a(class, "ViewportFrame") =>
+        {
+            Some(n.clamp(0.0, 1.0))
+        }
+        "ScrollBarImageTransparency" if is_a(class, "ScrollingFrame") => Some(n.clamp(0.0, 1.0)),
+        "GroupTransparency" if is_a(class, "CanvasGroup") => Some(n.clamp(0.0, 1.0)),
+        "Transparency" if is_a(class, "UIShadow") || is_a(class, "UIBlur") => Some(n.clamp(0.0, 1.0)),
+        "LineHeight"
+            if is_a(class, "TextLabel") || is_a(class, "TextButton") || is_a(class, "TextBox") =>
+        {
+            Some(n.clamp(0.0, 3.0))
+        }
+        "MaxVisibleGraphemes"
+            if is_a(class, "TextLabel") || is_a(class, "TextButton") || is_a(class, "TextBox") =>
+        {
+            Some(n.clamp(-1.0, f64::INFINITY))
+        }
+        "ScrollBarThickness" if is_a(class, "ScrollingFrame") => Some(n.clamp(0.0, f64::INFINITY)),
+        "BorderSizePixel" if is_a(class, "GuiObject") => Some(n.clamp(0.0, 100.0)),
+        "MinTextSize" | "MaxTextSize" if is_a(class, "UITextSizeConstraint") => {
+            Some(n.clamp(1.0, 100.0))
+        }
+        "Scale" if is_a(class, "UIScale") => Some(n.clamp(1e-7_f32 as f64, 1000.0)),
+        "AspectRatio" if is_a(class, "UIAspectRatioConstraint") => {
+            if n > 0.0 {
+                Some(n)
+            } else {
+                None
+            }
+        }
+        _ => Some(n),
+    }
+}
+
+fn style_format_g6(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let s = format!("{:.6}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn style_format_number_text(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    format!("{v}")
 }
 
 #[cfg(test)]

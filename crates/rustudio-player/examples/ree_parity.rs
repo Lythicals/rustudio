@@ -413,12 +413,20 @@ fn make_parity_doc(
     include_baseplate: bool,
     joints_off: bool,
     load_string: bool,
+    character_auto_loads: bool,
 ) -> Document {
     let mut doc = Document::empty();
     doc.ensure_services();
     let root = doc.dom.root_ref();
     if let Some(r) = doc.dom.get_by_ref_mut(root) {
         r.name = "Game".to_string();
+    }
+    if !character_auto_loads {
+        if let Some(players) = doc.find_child(root, "Players") {
+            if let Some(i) = doc.dom.get_by_ref_mut(players) {
+                i.properties.insert(ustr("CharacterAutoLoads"), Variant::Bool(false));
+            }
+        }
     }
     if let Some(ws) = doc.workspace() {
         if let Some(i) = doc.dom.get_by_ref_mut(ws) {
@@ -468,7 +476,7 @@ fn make_parity_doc(
 
 fn run_edit_probe(code: &str, opts: &ProbeOpts, wall_limit: Duration) -> (Vec<String>, bool, Option<String>) {
     let started = Instant::now();
-    let doc = make_parity_doc(false, false, false);
+    let doc = make_parity_doc(false, false, false, false);
     let rt = match Runtime::new() {
         Ok(r) => r,
         Err(e) => return (Vec::new(), false, Some(format!("Runtime::new failed: {e}"))),
@@ -556,7 +564,7 @@ fn run_single_probe(
 
     let started = Instant::now();
     let mut game = Game::new(None);
-    game.doc = make_parity_doc(false, false, mode == Mode::Server);
+    game.doc = make_parity_doc(false, false, mode == Mode::Server, false);
     configure_game_for_opts(&mut game, &opts);
 
     let ident = opts.identity.unwrap_or(security::GAME);
@@ -631,7 +639,7 @@ fn run_loopback_probe(
     let include_baseplate = name == "character_tools" || name == "character_spawn";
     let started = Instant::now();
     let mut game = Game::new(None);
-    game.doc = make_parity_doc(include_baseplate, opts.joints_off, true);
+    game.doc = make_parity_doc(include_baseplate, opts.joints_off, true, true);
     configure_game_for_opts(&mut game, &opts);
 
     // Put server script in ServerScriptService (starts before players join)
@@ -865,6 +873,7 @@ impl WorkerProc {
         cmd.env("RUSTUDIO_LOCAL_ASSETS", assets_dir)
             .env("RUSTUDIO_OFFLINE", "1")
             .env("RUSTUDIO_CORE_SCRIPTS", "0")
+            .env("RUSTUDIO_LOCAL_DATASTORE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

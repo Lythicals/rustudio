@@ -1656,6 +1656,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "GetFaceVertices" | "GetFaceNormals" | "GetFaceUVs" | "GetFaceColors" => {
+            if args.len() != 2 {
+                return Err(rt_err("EditableMesh function: expects 1 argument"));
+            }
+            if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
+                return Err(rt_err(format!("invalid argument #2 to '{name}' (int64 expected, got {})", a1.type_name())));
+            }
             let f = m.face(id1)?;
             let l = match name {
                 "GetFaceVertices" => &f.v,
@@ -1725,6 +1731,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "GetVertexFaces" => {
+            if args.len() != 2 {
+                return Err(rt_err("EditableMesh function: expects 1 argument"));
+            }
+            if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
+                return Err(rt_err(format!("invalid argument #2 to '{name}' (int64 expected, got {})", a1.type_name())));
+            }
             let v = m.check(id1, K_VERTEX)?;
             one(list(lua, m.vertex_faces_lifo(v, true))?)
         }
@@ -1853,6 +1865,15 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(list(lua, out)?)
         }
         "BatchSetValues" => {
+            if args.len() != 3 {
+                return Err(rt_err("BatchSetValues: expects 2 arguments (ids, values)"));
+            }
+            if !matches!(a1, Value::Table(_)) {
+                return Err(rt_err("BatchSetValues: ids must be an array"));
+            }
+            if !matches!(a2, Value::Table(_)) {
+                return Err(rt_err("BatchSetValues: values must be an array"));
+            }
             let ids = ids_of(&a1);
             let vals: Vec<Value> = match &a2 {
                 Value::Table(t) => t.clone().sequence_values::<Value>().filter_map(Result::ok).collect(),
@@ -1882,6 +1903,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "BatchGetValues" => {
+            if args.len() != 2 {
+                return Err(rt_err("BatchGetValues: expects 1 argument (ids)"));
+            }
+            if !matches!(a1, Value::Table(_)) {
+                return Err(rt_err("BatchGetValues: ids must be an array"));
+            }
             let ids = ids_of(&a1);
             let t = lua.create_table()?;
             for (i, id) in ids.iter().enumerate() {
@@ -2119,6 +2146,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "GetVertexNormals" | "GetVertexUVs" | "GetVertexColors" => {
+            if args.len() != 2 {
+                return Err(rt_err("EditableMesh function: expects 1 argument"));
+            }
+            if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
+                return Err(rt_err(format!("invalid argument #2 to '{name}' (int64 expected, got {})", a1.type_name())));
+            }
             let v = m.check(id1, K_VERTEX)?;
             let w = match name {
                 "GetVertexNormals" => 0,
@@ -2129,6 +2162,9 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "GetFacesWithColor" | "GetFacesWithNormal" | "GetFacesWithUV" | "GetVerticesWithColor"
         | "GetVerticesWithNormal" | "GetVerticesWithUV" => {
+            if args.len() != 2 {
+                return Err(rt_err("EditableMesh function: expects 1 argument"));
+            }
             let raw = luau_int64_arg(&a1, 2, Some(name))? as f64;
             let kind = if name.ends_with("Color") {
                 K_COLOR
@@ -2147,6 +2183,19 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "GetFacesWithAttribute" | "GetVerticesWithAttribute" => {
             let want_faces = name == "GetFacesWithAttribute";
+            if args.len() < 2 || a1.is_nil() {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
+                let kind_name = match &a1 {
+                    Value::Table(t) if t.raw_len() > 0 => "Array",
+                    Value::Table(_) => "Dictionary",
+                    Value::Boolean(_) => "bool",
+                    Value::String(_) => "string",
+                    _ => a1.type_name(),
+                };
+                return Err(rt_err(format!("Unable to cast {kind_name} to int64")));
+            }
             let raw = luau_int64_arg(&a1, 2, Some(name))? as f64;
             let kind = parse(raw).map(|p| p.0).unwrap_or(0);
             let mut out: Vec<u64> = Vec::new();

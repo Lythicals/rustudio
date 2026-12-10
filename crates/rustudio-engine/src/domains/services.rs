@@ -1397,9 +1397,155 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             arg_str(args, 1, "string")?;
             nothing()
         }
+        ("AnalyticsService", "LogCustomEvent" | "LogEconomyEvent" | "LogProgressionEvent" | "LogFunnelStepEvent" | "LogOnboardingFunnelStepEvent") => {
+            let type_label = |v: &Value| -> String {
+                if let Value::UserData(u) = v {
+                    if let Ok(e) = u.borrow::<crate::ltypes::LEnumItem>() {
+                        return e.enum_type.clone();
+                    }
+                    if opt_inst(v).is_some() {
+                        return "Instance".to_string();
+                    }
+                }
+                match v {
+                    Value::Nil => "nil",
+                    Value::Boolean(_) => "bool",
+                    Value::Integer(_) | Value::Number(_) => "double",
+                    Value::String(_) => "string",
+                    Value::Table(t) => if t.raw_len() > 0 { "Array" } else { "Dictionary" },
+                    Value::Function(_) => "function",
+                    Value::Thread(_) => "thread",
+                    _ => "userdata",
+                }
+                .to_string()
+            };
+            let check_str = |idx: usize, req: bool| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => {
+                        if req { Err(rt_err(format!("Argument {idx} missing or nil"))) } else { Ok(()) }
+                    }
+                    Some(Value::String(_) | Value::Number(_) | Value::Integer(_)) => Ok(()),
+                    Some(v) => Err(rt_err(format!("Unable to cast {} to string", type_label(v)))),
+                }
+            };
+            let check_num = |idx: usize, req: bool, target: &str| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => {
+                        if req { Err(rt_err(format!("Argument {idx} missing or nil"))) } else { Ok(()) }
+                    }
+                    Some(Value::Number(_) | Value::Integer(_)) => Ok(()),
+                    Some(Value::String(s)) if s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()).is_some() => Ok(()),
+                    Some(v) => Err(rt_err(format!("Unable to cast {} to {target}", type_label(v)))),
+                }
+            };
+            let check_dict = |idx: usize| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => Ok(()),
+                    Some(Value::Table(t)) => {
+                        if t.raw_len() > 0 {
+                            Err(rt_err("Unable to cast Array to Dictionary"))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Some(v) => Err(rt_err(format!("Unable to cast {} to Dictionary", type_label(v)))),
+                }
+            };
+            let check_enum = |idx: usize, enum_name: &str| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => Err(rt_err(format!("Argument {idx} missing or nil"))),
+                    Some(Value::UserData(u)) => {
+                        if let Ok(e) = u.borrow::<crate::ltypes::LEnumItem>() {
+                            if e.enum_type == enum_name {
+                                return Ok(());
+                            }
+                            return Err(rt_err(format!("Unable to cast {} to {enum_name}", e.enum_type)));
+                        }
+                        Err(rt_err(format!("Unable to cast {} to {enum_name}", type_label(&Value::UserData(u.clone())))))
+                    }
+                    Some(Value::String(s)) => {
+                        let text = s.to_str().ok();
+                        if text.as_deref().is_some_and(|t| crate::ltypes::LEnumItem::from_name(enum_name, t).is_some()) {
+                            Ok(())
+                        } else {
+                            Err(rt_err(format!("Unable to cast string to {enum_name}")))
+                        }
+                    }
+                    Some(Value::Integer(n)) => {
+                        if crate::ltypes::LEnumItem::from_value(enum_name, *n as u32).is_some() {
+                            Ok(())
+                        } else {
+                            Err(rt_err(format!("Unable to cast double to {enum_name}")))
+                        }
+                    }
+                    Some(Value::Number(f)) => {
+                        if *f >= 0.0 && f.fract() == 0.0 && crate::ltypes::LEnumItem::from_value(enum_name, *f as u32).is_some() {
+                            Ok(())
+                        } else {
+                            Err(rt_err(format!("Unable to cast double to {enum_name}")))
+                        }
+                    }
+                    Some(v) => Err(rt_err(format!("Unable to cast {} to {enum_name}", type_label(v)))),
+                }
+            };
+            let check_obj = |idx: usize| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => Ok(()),
+                    Some(v) if opt_inst(v).is_some() => Ok(()),
+                    Some(_) => Err(rt_err("Unable to cast value to Object")),
+                }
+            };
+            match name {
+                "LogCustomEvent" => {
+                    check_dict(4)?;
+                    check_num(3, false, "double")?;
+                    check_str(2, true)?;
+                    check_obj(1)?;
+                }
+                "LogEconomyEvent" => {
+                    check_dict(8)?;
+                    check_str(7, false)?;
+                    check_str(6, true)?;
+                    check_num(5, true, "float")?;
+                    check_num(4, true, "float")?;
+                    check_str(3, true)?;
+                    check_enum(2, "AnalyticsEconomyFlowType")?;
+                    check_obj(1)?;
+                }
+                "LogProgressionEvent" => {
+                    check_dict(6)?;
+                    check_str(5, false)?;
+                    check_num(4, true, "int")?;
+                    check_enum(3, "AnalyticsProgressionType")?;
+                    check_str(2, true)?;
+                    check_obj(1)?;
+                }
+                "LogFunnelStepEvent" => {
+                    check_dict(6)?;
+                    check_str(5, false)?;
+                    check_num(4, false, "int")?;
+                    check_str(3, false)?;
+                    check_str(2, true)?;
+                    check_obj(1)?;
+                }
+                "LogOnboardingFunnelStepEvent" => {
+                    check_dict(4)?;
+                    check_str(3, false)?;
+                    check_num(2, true, "int")?;
+                    check_obj(1)?;
+                }
+                _ => {}
+            }
+            let is_server = world(lua)?.side == Side::Server;
+            let msg = if is_server {
+                "AnalyticsService: Invalid status."
+            } else {
+                "AnalyticsService can only be executed on the game server."
+            };
+            emit(lua, rustudio_core::log::Level::Warn, msg.into())?;
+            nothing()
+        }
         ("AnalyticsService", _) => {
-            // Every other call takes the player first: Studio logs (doesn't
-            // throw) when it isn't one, and sends nothing in a Play test.
             impl_fn(lua, "analytics_player")?.call::<bool>(arg(args, 1))?;
             nothing()
         }
@@ -3863,6 +4009,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "member",
         lua.create_function(|_, (class, name): (String, String)| {
             let Some(api) = rustudio_core::api::get() else { return Ok((None, false)) };
+            if crate::runtime::security::rule(&class, &name).is_some_and(|r| r.not_scriptable) {
+                return Ok((None, false));
+            }
             Ok(match api.lookup(&class, &name) {
                 Some((_, m)) => (Some(match m.kind {
                     rustudio_core::api::Kind::Property => "Property",
@@ -3872,6 +4021,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 }), m.read_only),
                 None => (None, false),
             })
+        })?,
+    )?;
+    rs.set(
+        "prop_cap",
+        lua.create_function(|lua, (class, name, write): (String, String, bool)| {
+            Ok(crate::runtime::security::missing_prop_cap(lua, &class, &name, write))
         })?,
     )?;
     rs.set(

@@ -122,7 +122,7 @@ local function message_type(v)
 	end
 	if type(v) == "string" then
 		local ok, item = pcall(function() return Enum.MessageType[v] end)
-		if not ok then fail(string.format('Unable to cast string "%s" to MessageType', v)) end
+		if not ok then fail("Unable to cast string to MessageType") end
 		return item
 	end
 	fail("Argument 1 missing or nil")
@@ -177,7 +177,7 @@ local function emit(logger, mtype, message, context)
 end
 
 local function get_logger(parent_path, name)
-	if type(name) ~= "string" then fail("Argument 1 missing or nil") end
+	if type(name) ~= "string" then fail("missing argument #2 to 'GetLogger' (string expected)") end
 	if name == "" then fail("Logger name cannot be empty") end
 	if string.find(name, ".", 1, true) then fail("Logger name cannot contain '.'") end
 	local path = if parent_path then parent_path .. "." .. name else name
@@ -198,9 +198,9 @@ local function log_call(self, kind, a, b, c)
 		return
 	end
 	local mtype = Enum.MessageType[({ Info = "MessageInfo", Warn = "MessageWarning", Output = "MessageOutput", Error = "MessageError" })[kind]]
-	local text, ctx = emit(logger, mtype, message_arg(a, 1), b)
-	if kind == "Error" then
-		-- Studio raises a table: {message, stack, template, context}, printed as its message.
+	local text, ctx = emit(logger, mtype, message_arg(a, if logger then 2 else 1), b)
+	if kind == "Error" and not logger then
+		-- Studio LogService:Error raises a table; Logger:Error logs without throwing.
 		local err = { message = text, stack = stack_text(3), template = a, context = ctx }
 		error(setmetatable(err, { __tostring = function(e) return e.message end }), 0)
 	end
@@ -244,6 +244,7 @@ function LM.GetCore(self, name)
 end
 function LM.GetLogHistoryAsync(self, user)
 	if user == nil then fail("Argument 1 missing or nil") end
+	if typeof(user) == "Instance" then fail("Unable to cast Instance to User") end
 	-- The User object belongs to the experience's own log upload backend,
 	-- which a Play test doesn't have: the session's own history.
 	task.wait()
@@ -280,8 +281,12 @@ end
 
 function M.IsPropertyModified(self, prop)
 	local ro = prop_check(self, "IsPropertyModified", prop)
-	if self.ClassName == "Path" and ro then
+	if ro then
 		fail(string.format("Invalid argument to IsPropertyModified(): %s.%s is read-only", self.ClassName, prop))
+	end
+	local cap = rs.prop_cap(self.ClassName, prop, false)
+	if cap then
+		fail(string.format("The current thread cannot call IsPropertyModified() on %s.%s (lacking capability %s)", self.ClassName, prop, cap))
 	end
 	local d = default_instance(self.ClassName)
 	if not d then return false end
@@ -298,6 +303,10 @@ function M.ResetPropertyToDefault(self, prop)
 		fail("ResetPropertyToDefault() cannot be used on Path instances")
 	end
 	local ro = prop_check(self, "ResetPropertyToDefault", prop)
+	local cap = rs.prop_cap(self.ClassName, prop, true)
+	if cap then
+		fail(string.format("The current thread cannot call ResetPropertyToDefault() on %s.%s (lacking capability %s)", self.ClassName, prop, cap))
+	end
 	if ro then
 		fail(string.format("Invalid argument to ResetPropertyToDefault(): %s.%s is read-only", self.ClassName, prop))
 	end
@@ -314,6 +323,10 @@ end
 -- No StyleSheet applies to the instance: its styled value is its own.
 function M.GetStyled(self, prop, selector)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
+	local cap = rs.prop_cap(self.ClassName, prop, false)
+	if cap then
+		fail(string.format("The current thread cannot call GetStyled() on '%s' (lacking capability %s)", prop, cap))
+	end
 	if __rs_get_styled then
 		return __rs_get_styled(self, prop, selector)
 	end
@@ -324,6 +337,9 @@ function M.GetStyled(self, prop, selector)
 end
 function M.GetStyledPropertyChangedSignal(self, prop)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
+	if __rs_get_styled_signal then
+		return __rs_get_styled_signal(self, prop)
+	end
 	if rs.member(self.ClassName, prop) ~= "Property" then
 		fail(prop .. " is not a valid property name.")
 	end
@@ -1179,8 +1195,10 @@ function M.CreateCollection(self, ...)
 	return handle
 end
 
-function M.GetCollections(self, inst)
-	if inst == nil then fail("Argument 1 missing or nil") end
+function M.GetCollections(self, ...)
+	if select("#", ...) < 1 then fail("Argument 1 missing or nil") end
+	local inst = ...
+	if inst == nil then return {} end
 	if typeof(inst) ~= "Instance" then fail("Unable to cast value to Object") end
 	local out = {}
 	for _, entry in col_list do

@@ -254,17 +254,26 @@ pub fn call(
             }
             return Ok(MultiValue::new());
         }
-        let material = args
-            .get(1)
-            .and_then(|v| {
-                opt_ud::<LEnumItem>(v).or_else(|| match v {
-                    Value::String(s) => LEnumItem::from_name("Material", &s.to_string_lossy()),
-                    _ => None,
-                })
-            })
-            .filter(|e| e.enum_type == "Material")
-            .ok_or_else(|| rt_err("Unable to cast token to token"))?;
-        if name != "GetMaterialVariant" && matches!(material.name.as_str(), "Air" | "Water") {
+        let a1 = args.get(1).cloned().unwrap_or(Value::Nil);
+        if a1.is_nil() {
+            return Err(rt_err("Argument 1 missing or nil"));
+        }
+        let material = match &a1 {
+            Value::UserData(_) => opt_ud::<LEnumItem>(&a1).filter(|e| e.enum_type == "Material"),
+            Value::String(s) => LEnumItem::from_name("Material", &s.to_string_lossy()),
+            Value::Integer(n) => LEnumItem::from_value("Material", *n as u32),
+            Value::Number(f) if *f >= 0.0 && f.fract() == 0.0 => LEnumItem::from_value("Material", *f as u32),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            rt_err(format!("Unable to cast {} to Material", crate::runtime::ext::cast_type_name(&a1)))
+        })?;
+        if name != "GetMaterialVariant"
+            && matches!(
+                material.name.as_str(),
+                "Air" | "Water" | "Neon" | "Glass" | "ForceField"
+            )
+        {
             return Err(rt_err(format!(
                 "{name} failed: Material '{}' is not supported.",
                 material.name

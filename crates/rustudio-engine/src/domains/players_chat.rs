@@ -2756,7 +2756,7 @@ mod removed_player_tests {
                 r#"
                 local T = game:GetService("TextChatService")
                 local ok, err = pcall(function() T.ChatTranslationEnabled = false end)
-                assert(not ok and tostring(err):find("lacking capability RobloxScript", 1, true), tostring(err))
+                assert(not ok and tostring(err):find("lacking capability PluginOrOpenCloud", 1, true), tostring(err))
                 return true
                 "#,
             )

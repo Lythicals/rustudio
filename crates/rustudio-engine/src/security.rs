@@ -229,12 +229,49 @@ fn parse(text: &str) -> Option<Rules> {
                 }
                 None => (0, 0),
             };
-            let (rc, wc) = if class == "GeometryService" && name == "CreateBasicMeshPart" {
+            // Studio 0.747 capability overrides for properties & methods that drifted from older API dumps.
+            let (mut rc, mut wc) = if class == "GeometryService" && name == "CreateBasicMeshPart" {
                 (rc & !SB_INTERNAL_TEST, wc & !SB_INTERNAL_TEST)
             } else {
                 (rc, wc)
             };
-            let rs = if class == "Workspace" && name == "AuthorityMode" { 0 } else { rs };
+            let (mut rs, mut ws) = (rs, ws);
+            let mut not_scriptable = not_scriptable;
+            match (class, name) {
+                ("Instance", "AttributesSerialize" | "DefinesCapabilities") => {
+                    not_scriptable = true;
+                }
+                ("AvatarCollisionRules", "HitAndTouchDetectionMode") => {
+                    rs = ROBLOX_SCRIPT;
+                    ws = ROBLOX_SCRIPT;
+                }
+                ("Chat", "LoadDefaultChat") => {
+                    ws = 0;
+                    wc |= SB_PLUGIN_OR_OPEN_CLOUD;
+                }
+                ("Decal", "MetalnessMap" | "NormalMap" | "RoughnessMap")
+                | ("SoundService", "DefaultListenerLocation")
+                | ("StarterPlayer", "CreateDefaultPlayerModule")
+                | ("TextDocument", "TextContent")
+                | ("VoiceChatService", "DefaultDistanceAttenuation" | "EnableDefaultVoice" | "UseAudioApi") => {
+                    rs = 0;
+                    ws = 0;
+                    rc |= SB_PLUGIN_OR_OPEN_CLOUD;
+                    wc |= SB_PLUGIN_OR_OPEN_CLOUD;
+                }
+                ("Decal", "EmissiveMaskContent" | "MetalnessMapContent" | "NormalMapContent" | "RoughnessMapContent")
+                | ("TextChatService", "ChatTranslationEnabled" | "CreateDefaultCommands" | "CreateDefaultTextChannels")
+                | ("Workspace", "AuthorityMode")
+                | ("BaseWrap", "CageMeshContent" | "CageMeshId" | "CageOrigin" | "ImportOrigin")
+                | ("WrapLayer", "BindOffset" | "ReferenceMeshContent" | "ReferenceMeshId" | "ReferenceOrigin")
+                | ("WrapTarget", "Stiffness") => {
+                    rs = 0;
+                    ws = 0;
+                    rc = 0;
+                    wc |= SB_PLUGIN_OR_OPEN_CLOUD;
+                }
+                _ => {}
+            }
             let rule = Rule {
                 class,
                 kind,
@@ -342,11 +379,27 @@ pub fn restricted_names() -> Option<&'static FxHashSet<&'static str>> {
     let r = rules()?;
     Some(NAMES.get_or_init(|| {
         let mut set: FxHashSet<&'static str> = r.by_name.keys().copied().collect();
-        set.insert("ReloadAnimationClipAsync");
-        set.insert("InputPinData");
-        set.insert("GetValue");
-        set.insert("GetValueString");
-        set.insert("DisplayName");
+        for extra in [
+            "ReloadAnimationClipAsync",
+            "InputPinData",
+            "GetValue",
+            "GetValueString",
+            "DisplayName",
+            "InputSinkEnabled",
+            "Streaming",
+            "BanningEnabled",
+            "UseStrafingAnimations",
+            "Decoration",
+            "GrassLength",
+            "NextGenerationPhysicsSolver",
+            "PredictiveStreamingMode",
+            "StreamOutBehavior",
+            "StreamingIntegrityMode",
+            "StreamingMinRadius",
+            "StreamingTargetRadius",
+        ] {
+            set.insert(extra);
+        }
         set
     }))
 }
@@ -381,6 +434,27 @@ pub fn rule(class: &str, name: &str) -> Option<&'static Rule> {
         write: Req { legacy: PLUGIN, sandbox: 0 },
         not_scriptable: false,
     };
+    static PLUGIN_OR_OC_RW: Rule = Rule {
+        class: "",
+        kind: MKind::Property,
+        read: Req { legacy: 0, sandbox: SB_PLUGIN_OR_OPEN_CLOUD },
+        write: Req { legacy: 0, sandbox: SB_PLUGIN_OR_OPEN_CLOUD },
+        not_scriptable: false,
+    };
+    static PLUGIN_OR_OC_W: Rule = Rule {
+        class: "",
+        kind: MKind::Property,
+        read: Req { legacy: 0, sandbox: 0 },
+        write: Req { legacy: 0, sandbox: SB_PLUGIN_OR_OPEN_CLOUD },
+        not_scriptable: false,
+    };
+    static ROBLOX_SCRIPT_RW: Rule = Rule {
+        class: "",
+        kind: MKind::Property,
+        read: Req { legacy: ROBLOX_SCRIPT, sandbox: 0 },
+        write: Req { legacy: ROBLOX_SCRIPT, sandbox: 0 },
+        not_scriptable: false,
+    };
     if class == "AnimationNodeDefinition" && matches!(name, "NodeId" | "NodeType") {
         return None;
     }
@@ -397,6 +471,29 @@ pub fn rule(class: &str, name: &str) -> Option<&'static Rule> {
         if name == "DisplayName" {
             return Some(&STATS_ITEM_PROP_RULE);
         }
+    }
+    if (rustudio_core::doc::is_a(class, "LayerCollector") && name == "InputSinkEnabled")
+        || (class == "Players" && matches!(name, "BanningEnabled" | "UseStrafingAnimations"))
+        || (class == "Workspace"
+            && matches!(
+                name,
+                "NextGenerationPhysicsSolver"
+                    | "PredictiveStreamingMode"
+                    | "StreamOutBehavior"
+                    | "StreamingIntegrityMode"
+                    | "StreamingMinRadius"
+                    | "StreamingTargetRadius"
+            ))
+    {
+        return Some(&PLUGIN_OR_OC_RW);
+    }
+    if class == "Terrain" && matches!(name, "Decoration" | "GrassLength") {
+        return Some(&PLUGIN_OR_OC_W);
+    }
+    if (matches!(class, "AudioDeviceInput" | "AudioSpeechToText") && name == "Streaming")
+        || (class == "Workspace" && name == "InputSinkEnabled")
+    {
+        return Some(&ROBLOX_SCRIPT_RW);
     }
     let r = rules()?;
     let list = r.by_name.get(name)?;
@@ -851,6 +948,23 @@ pub fn check_method_identity(lua: &Lua, class: &str, name: &str) -> mlua::Result
     Ok(())
 }
 
+/// Missing capability name if the running thread lacks read (or write) permission on `class.name`.
+pub fn missing_prop_cap(lua: &Lua, class: &str, name: &str, write: bool) -> Option<&'static str> {
+    let rule = rule(class, name)?;
+    if rule.not_scriptable {
+        return None;
+    }
+    let id = current(lua);
+    if let Some(cap) = rule.read.missing(id) {
+        return Some(cap);
+    }
+    if write {
+        if let Some(cap) = rule.write.missing(id) {
+            return Some(cap);
+        }
+    }
+    None
+}
 /// A global that wants a legacy capability (settings, PluginManager).
 /// rustudio's own Lua never calls either.
 pub fn check_global(lua: &Lua, name: &str) -> mlua::Result<()> {

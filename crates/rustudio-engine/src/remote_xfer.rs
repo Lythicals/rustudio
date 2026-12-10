@@ -72,6 +72,7 @@ pub enum Xfer {
     /// Studio `ValueTable` (`0x1f`): string-keyed dictionary when `#t == 0`.
     Dict(Box<[(Box<[u8]>, Xfer)]>),
     Inst(Ref),
+    /// `InstanceHandle` (`Ref::none()` represents an empty handle).
     InstanceHandle(Ref),
     V3(Vec3),
     V2(Vec2),

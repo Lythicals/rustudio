@@ -2196,7 +2196,9 @@ function M.Move(self, dir_arg, rel_arg)
                 else
                     local inv = 1 / math.sqrt(sq)
                     local fx, fz = look.X * inv, look.Z * inv
-                    dir = Vector3.new(-fz * dir.X + fx * -dir.Z, 0, fx * dir.X + fz * -dir.Z)
+                    local rx = -fz * dir.X + fx * -dir.Z
+                    local rz = fx * dir.X + fz * -dir.Z
+                    dir = Vector3.new(if rx == 0 then 0 else rx, 0, if rz == 0 then 0 else rz)
                 end
             end
         end
@@ -2212,15 +2214,13 @@ function M.Move(self, dir_arg, rel_arg)
         if sq <= 1e-5 then
             dir = Vector3.zero
         else
-            local inv = 1 / math.sqrt(sq)
-            dir = Vector3.new(dx * inv, dy * inv, dz * inv)
+            local v = Vector3.new(dx, dy, dz).Unit
+            dir = Vector3.new(if v.X == 0 then 0 else v.X, if v.Y == 0 then 0 else v.Y, if v.Z == 0 then 0 else v.Z)
         end
     end
     local old = h.MoveDirection
     if old ~= dir then
         __rs_set_raw(h, "MoveDirection", dir)
-        fire(h, "Changed", "MoveDirection")
-        fire(h, "Changed:MoveDirection")
     end
 end
 
