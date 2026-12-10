@@ -303,6 +303,9 @@ impl dsp::Params for NodeParams<'_> {
 struct WireRec {
     valid: bool,
     connected: bool,
+    /// Whether the wire is currently listed on its source/target pin (GetConnectedWires).
+    on_source: bool,
+    on_target: bool,
     /// (source, source pin, target, target pin) while connected.
     ends: Option<(Ref, String, Ref, String)>,
     /// The four properties when validity was last decided: a change made
@@ -1148,7 +1151,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             ensure_player(lua, r)?;
             if let Some(n) = crate::ltypes::num(value) {
                 if let Some(p) = media(lua)?.players.get_mut(&r) {
-                    p.pos = n.max(0.0);
+                    p.pos = if p.playing { n.max(0.0) } else { n };
                     p.reset_next = false;
                 }
             }
@@ -1298,6 +1301,7 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
         (Some(Variant::String(a)), Variant::String(b)) => a == b,
         _ => false,
     };
+    let before_ends = wire_ends(world(lua)?.d(), r);
     {
         let mut w = world(lua)?;
         if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
@@ -1307,8 +1311,21 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
         w.record(RepOp::Prop(r, key.to_string()));
     }
     if !same {
+        // Adapted from `roblox-engine-emulator` (`src/services/audio.rs::rewired`):
+        // fire Changed("Connected") around disconnection and nil-end transitions.
+        let (old_on_src, old_on_tgt, old_conn) = media(lua)?
+            .wires
+            .get(&r)
+            .map(|rec| (rec.on_source, rec.on_target, rec.connected))
+            .unwrap_or((false, false, false));
+        let wire_in = in_dm(world(lua)?.d(), r);
+        if wire_in && (old_on_src != old_on_tgt || (before_ends.0.is_none() && before_ends.2.is_none())) {
+            let mut w = world(lua)?;
+            w.fire(r, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+            w.fire(r, "Changed:Connected", vec![]);
+        }
         validate(lua, r, true)?;
-        sync_wire(lua, r)?;
+        sync_wire_rewired(lua, r, old_conn)?;
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
         w.fire(r, &format!("Changed:{key}"), vec![]);
@@ -1358,49 +1375,76 @@ fn ends_are(d: &Document, w: Ref, seen: &(Option<Ref>, String, Option<Ref>, Stri
 /// four properties is set). `loud`: the checks against the connected graph
 /// run and errors print (a property write); quiet = discovered wire.
 fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
-    let (msg, valid) = {
+    let (msg, valid, on_source, on_target) = {
         let w = world(lua)?;
         let d = w.d();
         let (s, sn, t, tn) = wire_ends(d, wire);
         let wire_in = in_dm(d, wire);
+        let check_end = |inst: Option<Ref>, pin: &str, is_source: bool| -> (bool, bool) {
+            let Some(r) = inst else { return (false, true) };
+            let cls = class_of(d, r);
+            if !WIRABLE.contains(&cls.as_str()) {
+                return (false, false);
+            }
+            let (ins, outs) = pins(&cls);
+            let list = if is_source { outs } else { ins };
+            if list.contains(&pin) {
+                (in_dm(d, r), true)
+            } else {
+                (false, false)
+            }
+        };
+        let (s_in, s_ok) = check_end(s, &sn, true);
+        let (t_in, t_ok) = check_end(t, &tn, false);
         match (s, t) {
             (Some(s), Some(t)) => {
                 let (sc, tc) = (class_of(d, s), class_of(d, t));
                 let (_, souts) = pins(&sc);
                 let (tins, _) = pins(&tc);
                 if !WIRABLE.contains(&sc.as_str()) || !WIRABLE.contains(&tc.as_str()) {
-                    (None, false)
+                    (None, false, false, false)
                 } else if !souts.contains(&sn.as_str()) {
-                    (Some(format!("Invalid Wire Connection: \"{}\" has no \"{sn}\" output pin.", name_of(d, s))), false)
+                    let m = (wire_in && loud).then(|| {
+                        format!("Invalid Wire Connection: \"{}\" has no \"{sn}\" output pin.", name_of(d, s))
+                    });
+                    (m, false, false, false)
                 } else if !tins.contains(&tn.as_str()) {
-                    (Some(format!("Invalid Wire Connection: \"{}\" has no \"{tn}\" input pin.", name_of(d, t))), false)
+                    let m = (wire_in && loud).then(|| {
+                        format!("Invalid Wire Connection: \"{}\" has no \"{tn}\" input pin.", name_of(d, t))
+                    });
+                    (m, false, false, false)
                 } else if !loud {
-                    (None, true)
+                    (None, true, wire_in && s_in, wire_in && t_in)
                 } else if s == t || reaches(lua, d, t, s)? {
-                    (
-                        Some(format!(
+                    let m = (wire_in && loud).then(|| {
+                        format!(
                             "Invalid Wire Connection: Connecting \"{}\" to \"{}\" would create a loop.",
                             name_of(d, s),
                             name_of(d, t)
-                        )),
-                        false,
-                    )
+                        )
+                    });
+                    (m, false, false, false)
                 } else if duplicate(lua, d, wire, s, &sn, t, &tn)? {
-                    (
-                        Some(format!(
+                    let m = (wire_in && loud).then(|| {
+                        format!(
                             "Invalid Wire Connection: \"{}\"'s \"{sn}\" pin is already connected to \"{}\"'s \"{tn}\" pin.",
                             name_of(d, s),
                             name_of(d, t)
-                        )),
-                        false,
-                    )
+                        )
+                    });
+                    (m, false, false, false)
                 } else {
-                    (None, true)
+                    (None, true, wire_in && s_in, wire_in && t_in)
                 }
             }
-            _ => (None, false),
+            _ => {
+                // Adapted from `roblox-engine-emulator` (`src/services/audio.rs::status`):
+                // a half-connected wire in the DataModel with one valid in-DM end and the
+                // other end nil is listed in GetConnectedWires on its valid end.
+                let ok = wire_in && s_ok && t_ok;
+                (None, false, ok && s_in, ok && t_in)
+            }
         }
-        .map_msg(wire_in && loud)
     };
     if let Some(m) = msg {
         world(lua)?.output.push((Level::Error, m));
@@ -1412,6 +1456,8 @@ fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
     }
     let rec = m.wires.entry(wire).or_default();
     rec.valid = valid;
+    rec.on_source = on_source;
+    rec.on_target = on_target;
     rec.seen = Some(seen);
     m.graph_rev += 1;
     Ok(())
@@ -1490,19 +1536,42 @@ fn connected_now(lua: &Lua, wire: Ref) -> mlua::Result<bool> {
     })
 }
 
-/// Brings a wire's Connected up to date, firing WiringChanged on a change.
+/// Brings a wire's Connected and pin-listing state up to date, firing WiringChanged on a change.
 fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
-    let now = connected_now(lua, wire)?;
-    let new_ends = if now {
+    let (now, new_ends, on_src, on_tgt) = {
         let w = world(lua)?;
-        let (s, sn, t, tn) = wire_ends(w.d(), wire);
-        s.zip(t).map(|(s, t)| (s, sn, t, tn))
-    } else {
-        None
+        let d = w.d();
+        let (s, sn, t, tn) = wire_ends(d, wire);
+        let wire_in = in_dm(d, wire);
+        let valid = media(lua)?.wires.get(&wire).is_some_and(|r| r.valid);
+        let check_end = |inst: Option<Ref>, pin: &str, is_source: bool| -> (bool, bool) {
+            let Some(r) = inst else { return (false, true) };
+            let cls = class_of(d, r);
+            if !WIRABLE.contains(&cls.as_str()) {
+                return (false, false);
+            }
+            let (ins, outs) = pins(&cls);
+            let list = if is_source { outs } else { ins };
+            if list.contains(&pin) { (in_dm(d, r), true) } else { (false, false) }
+        };
+        let (s_in, s_ok) = check_end(s, &sn, true);
+        let (t_in, t_ok) = check_end(t, &tn, false);
+        let (on_s, on_t) = match (s, t) {
+            (Some(_), Some(_)) => if valid && wire_in { (s_in, t_in) } else { (false, false) },
+            _ => {
+                let ok = wire_in && s_ok && t_ok;
+                (ok && s_in, ok && t_in)
+            }
+        };
+        let now = valid && on_s && on_t;
+        let ends = if now { s.zip(t).map(|(s, t)| (s, sn, t, tn)) } else { None };
+        (now, ends, on_s, on_t)
     };
     let (prev_conn, prev_ends) = {
         let mut m = media(lua)?;
         let rec = m.wires.entry(wire).or_default();
+        rec.on_source = on_src;
+        rec.on_target = on_tgt;
         (rec.connected, rec.ends.clone())
     };
     if prev_conn == now && prev_ends == new_ends {
@@ -1540,6 +1609,58 @@ fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
             w.fire(s, "WiringChanged", vec![Value::Boolean(true), snv, wv.clone(), tv]);
             w.fire(t, "WiringChanged", vec![Value::Boolean(true), tnv, wv, sv]);
         }
+    }
+    Ok(())
+}
+
+fn sync_wire_rewired(lua: &Lua, wire: Ref, _old_conn: bool) -> mlua::Result<()> {
+    let now = connected_now(lua, wire)?;
+    let (new_ends, wire_in, nil_end) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let (s, sn, t, tn) = wire_ends(d, wire);
+        let ends = if now { s.zip(t).map(|(s, t)| (s, sn, t, tn)) } else { None };
+        (ends, in_dm(d, wire), s.is_none() || t.is_none())
+    };
+    let (prev_conn, prev_ends) = {
+        let mut m = media(lua)?;
+        let rec = m.wires.entry(wire).or_default();
+        (rec.connected, rec.ends.clone())
+    };
+    {
+        let mut m = media(lua)?;
+        m.graph_rev += 1;
+        let rec = m.wires.entry(wire).or_default();
+        rec.connected = now;
+        rec.ends = new_ends.clone();
+    }
+    let wv = inst_value(lua, wire)?;
+    if prev_conn {
+        if let Some((s, sn, t, tn)) = prev_ends {
+            let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+            let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+            let mut w = world(lua)?;
+            w.fire(s, "WiringChanged", vec![Value::Boolean(false), snv, wv.clone(), tv]);
+            w.fire(t, "WiringChanged", vec![Value::Boolean(false), tnv, wv.clone(), sv]);
+            w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+            w.fire(wire, "Changed:Connected", vec![]);
+        }
+    }
+    if now {
+        if let Some((s, sn, t, tn)) = new_ends {
+            let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+            let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+            let mut w = world(lua)?;
+            w.fire(s, "WiringChanged", vec![Value::Boolean(true), snv, wv.clone(), tv]);
+            w.fire(t, "WiringChanged", vec![Value::Boolean(true), tnv, wv, sv]);
+            w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+            w.fire(wire, "Changed:Connected", vec![]);
+        }
+    }
+    if wire_in && nil_end {
+        let mut w = world(lua)?;
+        w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+        w.fire(wire, "Changed:Connected", vec![]);
     }
     Ok(())
 }
@@ -1689,15 +1810,17 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
                 continue;
             }
             let (s, sn, t, tn) = wire_ends(d, w);
-            if (is_out_pin && s == Some(this) && sn == pin)
-                || (is_in_pin && t == Some(this) && tn == pin)
-            {
-                cand.push(w);
+            if is_out_pin && s == Some(this) && sn == pin {
+                cand.push((w, true));
+            } else if is_in_pin && t == Some(this) && tn == pin {
+                cand.push((w, false));
             }
         }
         drop(wd);
-        for w in cand {
-            if connected_now(lua, w)? {
+        let m = media(lua)?;
+        for (w, as_source) in cand {
+            let listed = m.wires.get(&w).is_some_and(|rec| if as_source { rec.on_source } else { rec.on_target });
+            if listed {
                 out.push(w);
             }
         }

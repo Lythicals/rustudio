@@ -838,8 +838,18 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             none()
         }
         "ReadPixelsBuffer" => {
-            let pos = v2(&arg(args, 1)).ok_or_else(|| rt_err("ReadPixelsBuffer: Vector2 position expected"))?;
-            let size = v2(&arg(args, 2)).ok_or_else(|| rt_err("ReadPixelsBuffer: Vector2 size expected"))?;
+            if args.len() != 3 {
+                return Err(rt_err("EditableImage:ReadPixelsBuffer expects 2 arguments"));
+            }
+            let ty_of = |v: &Value| match v { Value::Integer(_) => "number", _ => v.type_name() };
+            let a1 = arg(args, 1);
+            let pos = v2(&a1).ok_or_else(|| {
+                rt_err(format!("invalid argument #2 to 'ReadPixelsBuffer' (Vector2 expected, got {})", ty_of(&a1)))
+            })?;
+            let a2 = arg(args, 2);
+            let size = v2(&a2).ok_or_else(|| {
+                rt_err(format!("invalid argument #3 to 'ReadPixelsBuffer' (Vector2 expected, got {})", ty_of(&a2)))
+            })?;
             let out = with(|s| {
                 let img = s.images.get(&this).ok_or_else(|| rt_err("the EditableImage was destroyed"))?;
                 let (x0, y0, w, h) = (pos.x.floor() as i64, pos.y.floor() as i64, size.x.floor() as i64, size.y.floor() as i64);
@@ -856,10 +866,24 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             one(Value::Buffer(lua.create_buffer(out)?))
         }
         "WritePixelsBuffer" => {
-            let pos = v2(&arg(args, 1)).ok_or_else(|| rt_err("WritePixelsBuffer: Vector2 position expected"))?;
-            let size = v2(&arg(args, 2)).ok_or_else(|| rt_err("WritePixelsBuffer: Vector2 size expected"))?;
-            let Value::Buffer(b) = arg(args, 3) else {
-                return Err(rt_err("WritePixelsBuffer: buffer expected"));
+            if args.len() != 4 {
+                return Err(rt_err("EditableImage:WritePixelsBuffer expects 3 arguments"));
+            }
+            let ty_of = |v: &Value| match v { Value::Integer(_) => "number", _ => v.type_name() };
+            let a1 = arg(args, 1);
+            let pos = v2(&a1).ok_or_else(|| {
+                rt_err(format!("invalid argument #2 to 'WritePixelsBuffer' (Vector2 expected, got {})", ty_of(&a1)))
+            })?;
+            let a2 = arg(args, 2);
+            let size = v2(&a2).ok_or_else(|| {
+                rt_err(format!("invalid argument #3 to 'WritePixelsBuffer' (Vector2 expected, got {})", ty_of(&a2)))
+            })?;
+            let a3 = arg(args, 3);
+            let Value::Buffer(b) = a3 else {
+                return Err(rt_err(format!(
+                    "invalid argument #4 to 'WritePixelsBuffer' (buffer expected, got {})",
+                    ty_of(&a3)
+                )));
             };
             let data = b.to_vec();
             edit_pixels(this, |iw, ih, px| {

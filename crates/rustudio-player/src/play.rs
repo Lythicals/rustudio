@@ -476,6 +476,9 @@ impl ServerPhase {
                 }
                 npc::NpcEvent::State(h, old, new) => {
                     let Some(h) = m(*h) else { continue };
+                    if let Some(mut w) = rt.world_mut() {
+                        w.humanoid_states.insert(h, new.enum_name());
+                    }
                     let item = |s: State| {
                         LEnumItem::from_name("HumanoidStateType", s.enum_name())
                             .and_then(|e| rustudio_engine::ltypes::enum_value(&rt.lua, e).ok())
@@ -5302,11 +5305,17 @@ impl Game {
             Some(Variant::Float64(v)) => v as f32,
             _ => 0.0,
         };
+        // Update Dead state in server runtime before any HealthChanged fires so
+        // `Humanoid:GetState()` already reads `Dead` inside HealthChanged handlers.
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Some(mut w) = rt.world_mut() {
+                w.humanoid_states.insert(humanoid, "Dead");
+            }
+        });
         if !break_joints {
-            if health < 0.0 {
+            if health != 0.0 {
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
-                    rt.fire(humanoid, "HealthChanged", vec![Value::Number(0.0)]);
                     rt.dispatch();
                 });
                 self.record(RepOp::Prop(humanoid, "Health".into()));
@@ -5328,19 +5337,18 @@ impl Game {
             .filter(|i| rustudio_core::doc::is_a(&i.class, "JointInstance") || rustudio_engine::rig::is_animated_joint(&i.class))
             .map(|i| i.referent())
             .collect();
-        if !motors.is_empty() || health < 0.0 {
+        if !motors.is_empty() || health != 0.0 {
             let detach_list = motors.clone();
             self.with_side(Side::Server, |rt, _, _| {
                 for m in detach_list {
                     let _ = rustudio_engine::runtime::set_parent(&rt.lua, m, Ref::none());
                 }
-                if health < 0.0 {
+                if health != 0.0 {
                     rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
-                    rt.fire(humanoid, "HealthChanged", vec![Value::Number(0.0)]);
                 }
                 rt.dispatch();
             });
-            if health < 0.0 {
+            if health != 0.0 {
                 self.record(RepOp::Prop(humanoid, "Health".into()));
             }
         }

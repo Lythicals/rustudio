@@ -244,6 +244,7 @@ function LM.GetCore(self, name)
 end
 function LM.GetLogHistoryAsync(self, user)
 	if user == nil then fail("Argument 1 missing or nil") end
+	if typeof(user) == "Instance" then fail("Unable to cast Instance to User") end
 	-- The User object belongs to the experience's own log upload backend,
 	-- which a Play test doesn't have: the session's own history.
 	task.wait()
@@ -280,8 +281,12 @@ end
 
 function M.IsPropertyModified(self, prop)
 	local ro = prop_check(self, "IsPropertyModified", prop)
-	if self.ClassName == "Path" and ro then
+	if ro then
 		fail(string.format("Invalid argument to IsPropertyModified(): %s.%s is read-only", self.ClassName, prop))
+	end
+	local cap = rs.prop_cap(self.ClassName, prop, false)
+	if cap then
+		fail(string.format("The current thread cannot call IsPropertyModified() on %s.%s (lacking capability %s)", self.ClassName, prop, cap))
 	end
 	local d = default_instance(self.ClassName)
 	if not d then return false end
@@ -298,6 +303,10 @@ function M.ResetPropertyToDefault(self, prop)
 		fail("ResetPropertyToDefault() cannot be used on Path instances")
 	end
 	local ro = prop_check(self, "ResetPropertyToDefault", prop)
+	local cap = rs.prop_cap(self.ClassName, prop, true)
+	if cap then
+		fail(string.format("The current thread cannot call ResetPropertyToDefault() on %s.%s (lacking capability %s)", self.ClassName, prop, cap))
+	end
 	if ro then
 		fail(string.format("Invalid argument to ResetPropertyToDefault(): %s.%s is read-only", self.ClassName, prop))
 	end
@@ -314,6 +323,10 @@ end
 -- No StyleSheet applies to the instance: its styled value is its own.
 function M.GetStyled(self, prop, selector)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
+	local cap = rs.prop_cap(self.ClassName, prop, false)
+	if cap then
+		fail(string.format("The current thread cannot call GetStyled() on '%s' (lacking capability %s)", prop, cap))
+	end
 	if __rs_get_styled then
 		return __rs_get_styled(self, prop, selector)
 	end
@@ -1179,8 +1192,10 @@ function M.CreateCollection(self, ...)
 	return handle
 end
 
-function M.GetCollections(self, inst)
-	if inst == nil then fail("Argument 1 missing or nil") end
+function M.GetCollections(self, ...)
+	if select("#", ...) < 1 then fail("Argument 1 missing or nil") end
+	local inst = ...
+	if inst == nil then return {} end
 	if typeof(inst) ~= "Instance" then fail("Unable to cast value to Object") end
 	local out = {}
 	for _, entry in col_list do

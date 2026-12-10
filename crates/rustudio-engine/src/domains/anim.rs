@@ -986,10 +986,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                 Value::Nil => None,
                 other => {
                     let Some(r) = opt_inst(other) else {
-                        return Err(rt_err(format!(
-                            "Unable to cast {} to Object",
-                            crate::runtime::ext::cast_type_name(other)
-                        )));
+                        return Err(rt_err("Unable to cast value to Object"));
                     };
                     Some(r)
                 }
@@ -1024,7 +1021,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                 };
                 (bp, loc)
             };
-            store_prop(lua, this, "WalkToPart", Variant::Ref(base_part.unwrap_or(Ref::none())))?;
+            let prev_part = match world(lua)?.d().prop(this, "WalkToPart") {
+                Some(Variant::Ref(r)) if !r.is_none() => Some(r),
+                _ => None,
+            };
+            if prev_part != base_part {
+                store_prop(lua, this, "WalkToPart", Variant::Ref(base_part.unwrap_or(Ref::none())))?;
+            }
             let prev_pt = rustudio_render::scene::vec3_of(world(lua)?.d().prop(this, "WalkToPoint"));
             store_prop(
                 lua,

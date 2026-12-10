@@ -7618,6 +7618,8 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         }
         ("Camera", "HeadScale") => stored_or(lua, r, key, |_| Ok(Value::Number(1.0))),
         ("Camera", "HeadLocked") => stored_or(lua, r, key, |_| Ok(Value::Boolean(true))),
+        ("Terrain", "Decoration") => stored_or(lua, r, key, |_| Ok(Value::Boolean(false))),
+        ("Terrain", "GrassLength") => stored_or(lua, r, key, |_| Ok(Value::Number(0.7))),
         ("Humanoid", "MoveDirection") => stored_or(lua, r, key, |l| {
             Ok(LVector3(Vec3::ZERO).into_value())
         }),
@@ -7625,8 +7627,8 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         // the rig's HumanoidRootPart, else
         // UpperTorso (R15) / Torso (R6). Old free-model NPCs test
         // `Humanoid.Torso ~= nil` to see they're alive (Place B's ZombieScript).
-        ("Humanoid", "RootPart" | "Torso") => {
-            let root = {
+        ("Humanoid", "RootPart" | "Torso" | "LeftLeg" | "RightLeg") => {
+            let found = {
                 let w = world(lua)?;
                 let d = w.d();
                 let parent = d
@@ -7636,7 +7638,6 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                     .unwrap_or_else(Ref::none);
                 // RigType: R6 0, R15 1.
                 let r15 = rustudio_render::scene::enum_u32(d.prop(r, "RigType")).unwrap_or(0) != 0;
-                let fallback = if r15 { mech::ROOT_PART_FALLBACK_R15 } else { mech::ROOT_PART_FALLBACK_R6 };
                 let part_named = |name: &str| {
                     d.dom.get_by_ref(parent).and_then(|p| {
                         p.children().iter().copied().find(|c| {
@@ -7646,9 +7647,16 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                         })
                     })
                 };
-                part_named("HumanoidRootPart").or_else(|| part_named(fallback))
+                match key {
+                    "LeftLeg" => part_named(if r15 { "LeftUpperLeg" } else { "Left Leg" }),
+                    "RightLeg" => part_named(if r15 { "RightUpperLeg" } else { "Right Leg" }),
+                    _ => {
+                        let fallback = if r15 { mech::ROOT_PART_FALLBACK_R15 } else { mech::ROOT_PART_FALLBACK_R6 };
+                        part_named("HumanoidRootPart").or_else(|| part_named(fallback))
+                    }
+                }
             };
-            Ok(Some(match root {
+            Ok(Some(match found {
                 Some(x) => inst_value(lua, x)?,
                 None => Value::Nil,
             }))
@@ -8173,6 +8181,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
         ("Humanoid", "Jump")
             | ("Humanoid", "WalkToPoint")
             | ("Humanoid", "PlatformStand")
+            | ("Humanoid", "Torso" | "LeftLeg" | "RightLeg")
             | ("Model", "WorldPivot")
     )
 }
@@ -8406,6 +8415,26 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 w.fire(r, &format!("Changed:{float_key}"), vec![]);
             }
             Ok(true)
+        }
+        ("Humanoid", "Torso" | "LeftLeg" | "RightLeg") => {
+            // Deprecated limb properties: Roblox validates BasePart or nil, then ignores the write (no store, no Changed).
+            match value {
+                Value::Nil => Ok(true),
+                v => match opt_inst(v) {
+                    Some(x) => {
+                        let cls = world(lua)?.d().class_of(x).map(|c| c.to_string()).unwrap_or_default();
+                        if doc::is_a(&cls, "BasePart") {
+                            Ok(true)
+                        } else {
+                            Err(rt_err(format!("Expected BasePart got {cls} for Humanoid.{key}.")))
+                        }
+                    }
+                    None => Err(rt_err(format!(
+                        "Unable to assign property {key}. BasePart expected, got {}",
+                        value.type_name()
+                    ))),
+                },
+            }
         }
         ("Humanoid", "WalkToPoint") => {
             if let Some(p) = opt_ud::<LVector3>(value) {
@@ -9179,9 +9208,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         "GetNetworkOwner" => one(Value::Nil),
         "CanSetNetworkOwnership" => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
         "CanCollideWith" => {
+            if args.len() < 2 {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
             let a1 = arg(args, 1);
             if matches!(a1, Value::Nil) {
-                return Err(rt_err("Argument 1 missing or nil"));
+                return Err(rt_err("CanCollideWith expects a BasePart argument."));
             }
             let Some(other) = opt_inst(&a1) else {
                 return Err(rt_err("Unable to cast value to Object"));
@@ -10273,14 +10305,39 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "SetListener" => {
-            let mode = opt_ud::<LEnumItem>(&arg(args, 1))
-                .filter(|e| e.enum_type == "ListenerType")
-                .ok_or_else(|| rt_err("SetListener: ListenerType expected"))?
-                .value;
-            let cf = opt_ud::<LCFrame>(&arg(args, 2)).map(|x| x.0);
-            let part = opt_inst(&arg(args, 2));
-            if mode > 3 || (mode == 1 && cf.is_none()) || (mode >= 2 && part.is_none()) {
-                return Err(rt_err("SetListener: invalid listener"));
+            let a1 = arg(args, 1);
+            if matches!(a1, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let mode = match &a1 {
+                Value::UserData(_) => opt_ud::<LEnumItem>(&a1)
+                    .filter(|e| e.enum_type == "ListenerType")
+                    .map(|e| e.value),
+                Value::String(s) => s
+                    .to_str()
+                    .ok()
+                    .and_then(|t| LEnumItem::from_name("ListenerType", &t))
+                    .map(|e| e.value),
+                Value::Integer(n) => LEnumItem::from_value("ListenerType", *n as u32).map(|e| e.value),
+                Value::Number(f) if *f >= 0.0 && f.fract() == 0.0 => {
+                    LEnumItem::from_value("ListenerType", *f as u32).map(|e| e.value)
+                }
+                _ => None,
+            }
+            .ok_or_else(|| rt_err(format!("Unable to cast {} to ListenerType", cast_type_name(&a1))))?;
+            let a2 = arg(args, 2);
+            let cf = opt_ud::<LCFrame>(&a2).map(|x| x.0);
+            let part = opt_inst(&a2);
+            if mode == 1 && cf.is_none() {
+                if matches!(a2, Value::Nil) {
+                    return Err(rt_err("SoundService:SetListener called with an incorrect argument."));
+                }
+                return Err(rt_err(
+                    "SoundService:SetListener value given is not a valid CFrame when given Enum.ListenerType.CFrame",
+                ));
+            }
+            if mode >= 2 && part.is_none() {
+                return Err(rt_err("SoundService:SetListener called with an incorrect argument."));
             }
             world(lua)?.input.sound_listener = Some((mode, cf, part));
             none()
@@ -10377,7 +10434,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     if args.len() >= 3 {
                         let a2 = arg(args, 2);
                         if matches!(a2, Value::Nil) {
-                            return if name == "HasTag" { one(Value::Boolean(false)) } else { none() };
+                            return Err(rt_err("Argument 3 missing or nil"));
                         }
                         let tag = cast_string_param(lua, &a2, 2, true)?;
                         return match name {
