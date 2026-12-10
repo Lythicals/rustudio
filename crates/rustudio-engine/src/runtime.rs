@@ -2030,7 +2030,11 @@ const LUA_METHODS: &[(&str, &str)] = &[
 /// (Scriptability::None, or tagged NotScriptable: Instance.Attributes and
 /// Tags are Custom + NotScriptable): Studio's `inst.name` finds a child.
 pub(super) fn prop_hidden_from_scripts(class: &str, name: &str) -> bool {
-    if class == "Workspace" && name == "AuthorityMode" {
+    if (class == "Workspace" && name == "AuthorityMode")
+        || (class == "Terrain" && matches!(name, "Decoration" | "GrassLength"))
+        || (doc::is_a(class, "TriangleMeshPart")
+            && matches!(name, "CollisionFidelity" | "CollisionPrecision" | "FluidFidelity"))
+    {
         return false;
     }
     let db = doc::db();
@@ -2624,14 +2628,20 @@ fn method_fn(
 /// A Lua-written method's function: a named C function that checks self
 /// and the arguments, then calls the Lua implementation (which may yield)
 /// through a continuation.
-fn lua_method_fn(lua: &Lua, name: &'static str, base: &'static str) -> mlua::Result<Function> {
-    if let Some(f) = cache(lua)?.methods.get(&(base, name)) {
+fn lua_method_fn(
+    lua: &Lua,
+    name: &'static str,
+    base: &'static str,
+    alias: Option<&'static str>,
+) -> mlua::Result<Function> {
+    let cache_key = alias.unwrap_or(name);
+    if let Some(f) = cache(lua)?.methods.get(&(base, cache_key)) {
         return Ok(f.clone());
     }
     let check = lua.create_function(move |lua, args: MultiValue| {
         checked(
             lua,
-            member_self(lua, &args, base, name)
+            member_self(lua, &args, base, cache_key)
                 .and_then(|this| {
                     let cls = inst_class(lua, this)?.0;
                     lua_method_args(lua, cls.as_str(), name, &args)
@@ -2640,8 +2650,8 @@ fn lua_method_fn(lua: &Lua, name: &'static str, base: &'static str) -> mlua::Res
         )
     })?;
     let imp: Option<Function> = lua_methods(lua)?.get(name)?;
-    let f = crate::cmeta::method(lua, name, Some(check), imp, None)?;
-    cache(lua)?.methods.insert((base, name), f.clone());
+    let f = crate::cmeta::method(lua, cache_key, Some(check), imp, None)?;
+    cache(lua)?.methods.insert((base, cache_key), f.clone());
     Ok(f)
 }
 
@@ -3890,7 +3900,9 @@ fn index_routed(
                 "{key} is a callback member of {class}; you can only set the callback value, get is not available"
             )));
         }
-        Disp::LuaMethod(method, base) => return Ok(Value::Function(lua_method_fn(lua, method, base)?)),
+        Disp::LuaMethod(method, base) => {
+            return Ok(Value::Function(lua_method_fn(lua, method, base, ext::deprecated_name(key))?));
+        }
         Disp::Method(method, base) => {
             return Ok(Value::Function(method_fn(lua, method, base, ext::deprecated_name(key))?));
         }
@@ -3924,6 +3936,14 @@ fn index_routed(
     // named "transparency" there (VFX Suite's buttons), not Transparency.
     let api_alias = |c: &str| rustudio_core::api::get().map_or(true, |a| a.lookup(c, key).is_some());
     if let Some(cap) = capitalized(key).filter(|c| real_member(&class, c) && api_alias(&class)) {
+        if key == "loadAsset" && class == "InsertService" {
+            if let Disp::Method(method, base) = routes::route(class_u, &cap, -1).disp {
+                return Ok(Value::Function(method_fn(lua, method, base, Some("loadAsset"))?));
+            }
+            if let Disp::LuaMethod(method, base) = routes::route(class_u, &cap, -1).disp {
+                return Ok(Value::Function(lua_method_fn(lua, method, base, Some("loadAsset"))?));
+            }
+        }
         return index(lua, r, &cap);
     }
     // UICorner's per-corner radii (in the API dump; the reflection database
@@ -4284,10 +4304,8 @@ fn prop_get_plain(
     };
     // An unset object property (game.Workspace, workspace.Terrain, …) yields
     // to a child of the same name, which is what those properties point at.
-    if matches!(value, None | Some(Variant::Ref(_)))
-        && value
-            .as_ref()
-            .is_none_or(|v| matches!(v, Variant::Ref(x) if x.is_none()))
+    if matches!(value, Some(Variant::Ref(x)) if x.is_none())
+        || (value.is_none() && !stubs::typed_default(class, key))
     {
         let child = {
             let w = world(lua)?;
@@ -9212,16 +9230,22 @@ function __rs_invoke_callback(cb, ident, owner, ...)
     error(res[2], 0)
 end
 local rs_copy_invoke = __rs_copy_invoke
-function __rs_lua_methods.Invoke(self, ...)
-    member(self, "BindableFunction", "Invoke")
-    local n = select("#", ...)
-    local args = table.pack(rs_copy_invoke(n + 1, ...))
-    local cb, ident, owner = __rs_wait_callback(self, "OnInvoke")
-    local done, ok, res = false, false, nil
+function __rs_run_invoke_cb(cb, ident, owner, ...)
+    local args = table.pack(...)
+    local done, ok, res, yielded = false, false, nil, false
     local waiter = nil
     local co = coroutine.create(function()
         local prev_id, prev_owner = rs_push_ctx(ident, owner)
-        local r = table.pack(pcall(cb, table.unpack(args, 1, args.n)))
+        local r = table.pack(xpcall(function()
+            return cb(table.unpack(args, 1, args.n))
+        end, function(e)
+            if not yielded then
+                local is_str = type(e) == "string" or type(e) == "number"
+                local log_msg = if is_str then tostring(e) else "Error occurred, no output from Luau."
+                __rs_report_callback_error(log_msg, coroutine.running())
+            end
+            return e
+        end))
         rs_restore_ctx(prev_id, prev_owner)
         ok = r[1]
         res = r
@@ -9234,12 +9258,26 @@ function __rs_lua_methods.Invoke(self, ...)
     end)
     coroutine.resume(co)
     if not done then
+        yielded = true
         can_yield("thread is not yieldable")
         waiter = running()
         yield()
     end
     if not ok then
-        error(res[2], 0)
+        local e = res[2]
+        local caller_msg = if type(e) == "string" or type(e) == "number" then tostring(e) else ""
+        return false, caller_msg
+    end
+    return true, res
+end
+function __rs_lua_methods.Invoke(self, ...)
+    member(self, "BindableFunction", "Invoke")
+    local n = select("#", ...)
+    local args = table.pack(rs_copy_invoke(n + 1, ...))
+    local cb, ident, owner = __rs_wait_callback(self, "OnInvoke")
+    local ok, res = __rs_run_invoke_cb(cb, ident, owner, table.unpack(args, 1, args.n))
+    if not ok then
+        error(res, 0)
     end
     local out_n = res.n - 1
     if out_n <= 0 then
@@ -9372,7 +9410,16 @@ pub(crate) mod table_copy {
 
     #[inline]
     pub(super) fn is_script_proxy(u: &AnyUserData) -> bool {
-        u.type_id().is_none() && crate::ltypes::cframe_of(u).is_none()
+        u.type_id().is_none()
+            && crate::ltypes::cframe_of(u).is_none()
+            && crate::ltypes::vector2_of(u).is_none()
+            && crate::ltypes::color3_of(u).is_none()
+            && crate::ltypes::udim_of(u).is_none()
+            && crate::ltypes::udim2_of(u).is_none()
+            && crate::ltypes::brickcolor_of(u).is_none()
+            && crate::ltypes::rect_of(u).is_none()
+            && crate::ltypes::numberrange_of(u).is_none()
+            && opt_inst(&Value::UserData(u.clone())).is_none()
     }
 
     #[inline]
@@ -9414,7 +9461,7 @@ pub(crate) mod table_copy {
         Ok(())
     }
 
-    fn raw_tostring_key(lua: &Lua, k: &Value) -> mlua::Result<String> {
+    pub fn raw_tostring_key(lua: &Lua, k: &Value) -> mlua::Result<String> {
         let tostring: Function = lua.globals().get("tostring")?;
         let mut out: Option<String> = None;
         let mut err_str: Option<String> = None;
@@ -10568,6 +10615,14 @@ impl Runtime {
             Ok(out)
         })?;
         g.set("__rs_copy_invoke", crate::cmeta::wrap_named(lua, "__rs_copy_invoke", rs_copy_invoke)?)?;
+        g.set(
+            "__rs_report_callback_error",
+            lua.create_function(|lua, (msg, co): (String, Thread)| {
+                let frames = thread_frames(lua, &co);
+                report_frames(lua, &rt_err(msg), frames);
+                Ok(())
+            })?,
+        )?;
         g.set(
             "time",
             lua.create_function(|lua, ()| {
@@ -11891,13 +11946,29 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         .exec()?;
         if let Ok(lm) = g.get::<Table>("__rs_lua_methods") {
             if let Ok(orig) = lm.get::<Function>("SetSharedTable") {
-                let wrapped = lua.create_function(move |_, args: mlua::MultiValue| {
-                    if let Some(st) = args.get(2) {
+                let wrapped = lua.create_function(move |lua, args: mlua::MultiValue| {
+                    let mut vec: Vec<Value> = args.into_iter().collect();
+                    if let Some(name_v) = vec.get(1) {
+                        let name = string_param(lua, name_v, 1, false, vec.len())?;
+                        vec[1] = Value::String(lua.create_string(&name)?);
+                    }
+                    if let Some(st) = vec.get(2) {
                         crate::sharedtable::mark(st);
                     }
-                    orig.call::<mlua::MultiValue>(args)
+                    orig.call::<mlua::MultiValue>(MultiValue::from_vec(vec))
                 })?;
                 lm.set("SetSharedTable", wrapped)?;
+            }
+            if let Ok(orig) = lm.get::<Function>("GetSharedTable") {
+                let wrapped = lua.create_function(move |lua, args: mlua::MultiValue| {
+                    let mut vec: Vec<Value> = args.into_iter().collect();
+                    if let Some(name_v) = vec.get(1) {
+                        let name = string_param(lua, name_v, 1, false, vec.len())?;
+                        vec[1] = Value::String(lua.create_string(&name)?);
+                    }
+                    orig.call::<mlua::MultiValue>(MultiValue::from_vec(vec))
+                })?;
+                lm.set("GetSharedTable", wrapped)?;
             }
             install_udim2_tween_hooks(lua, &lm)?;
         }
@@ -13647,7 +13718,22 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
             Ok(())
         } else {
-            Err(unsafe { lua.exec_raw_lua(|raw| raw.rs_pop_error(co, st)) })
+            Err(unsafe {
+                lua.exec_raw_lua(|raw| {
+                    let ty = ffi::lua_type(co, -1);
+                    if matches!(ty, ffi::LUA_TSTRING | ffi::LUA_TNUMBER | ffi::LUA_TUSERDATA) {
+                        let err = raw.rs_pop_error(co, st);
+                        if ty == ffi::LUA_TUSERDATA && matches!(&err, mlua::Error::RuntimeError(m) if m.starts_with("(error object is a ")) {
+                            mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
+                        } else {
+                            err
+                        }
+                    } else {
+                        ffi::lua_pop(co, 1);
+                        mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
+                    }
+                })
+            })
         }
     } else {
         th.resume::<()>(MultiValue::from_vec(args))
@@ -14010,11 +14096,11 @@ function __rs_serve_client_invoke(remote, id, ...)
         if remote.Parent == nil then return end
         cb, ident, owner = __rs_get_callback(remote, "OnClientInvoke")
     end
-    local res = table.pack(pcall(__rs_invoke_callback, cb, ident, owner, ...))
-    if res[1] then
+    local ok, res = __rs_run_invoke_cb(cb, ident, owner, ...)
+    if ok then
         __rs_invoke_reply(id, true, nil, table.unpack(res, 2, res.n))
     else
-        __rs_invoke_reply(id, false, nil, tostring(res[2]))
+        __rs_invoke_reply(id, false, nil, res)
     end
 end
 -- Server side of InvokeServer: held until OnServerInvoke is set, as Roblox
@@ -14026,11 +14112,11 @@ function __rs_serve_invoke(remote, player, id, ...)
         if remote.Parent == nil then return end
         cb, ident, owner = __rs_get_callback(remote, "OnServerInvoke")
     end
-    local res = table.pack(pcall(__rs_invoke_callback, cb, ident, owner, player, ...))
-    if res[1] then
+    local ok, res = __rs_run_invoke_cb(cb, ident, owner, player, ...)
+    if ok then
         __rs_invoke_reply(id, true, player, table.unpack(res, 2, res.n))
     else
-        __rs_invoke_reply(id, false, player, tostring(res[2]))
+        __rs_invoke_reply(id, false, player, res)
     end
 end
 "##;
@@ -14045,9 +14131,8 @@ impl Runtime {
             "__rs_has_peer",
             lua.create_function(|lua, ()| Ok(world(lua)?.has_peer))?,
         )?;
-        g.set(
-            "__rs_invoke_server",
-            lua.create_function(|lua, args: MultiValue| {
+        let invoke_server_fn = lua.create_function(|lua, args: MultiValue| {
+            let r = (|| -> mlua::Result<MultiValue> {
                 let mut it = args.into_iter();
                 let remote = it
                     .next()
@@ -14081,9 +14166,11 @@ impl Runtime {
                     kind: RemoteKind::Invoke(id),
                     args: payload,
                 });
-                Ok(())
-            })?,
-        )?;
+                Ok(MultiValue::new())
+            })();
+            checked(lua, r)
+        })?;
+        g.set("__rs_invoke_server", crate::cmeta::wrap(lua, invoke_server_fn, true)?)?;
         g.set(
             "__rs_invoke_reply",
             lua.create_function(|lua, args: MultiValue| {
@@ -14124,6 +14211,12 @@ impl Runtime {
         }
         for a in args {
             match import(lua, a, map) {
+                Ok(v) if matches!(v, Value::Table(_) | Value::Buffer(_)) => {
+                    match table_copy::capture_value(lua, &v, 0) {
+                        Ok(sent) => vals.push(sent),
+                        Err(_) => vals.push(v),
+                    }
+                }
                 Ok(v) => vals.push(v),
                 Err(e) => report(lua, &e),
             }
@@ -16180,7 +16273,7 @@ mod legacy_tests {
             local part = Instance.new(\"Part\", workspace)\n\
             game:GetService(\"Debris\"):AddItem(part, 0.5)\n\
             delay(1, function() print(\"debris\", part.Parent) end)\n\
-            local okds, errds = pcall(function() return game:GetService(\"DataStoreService\"):GetDataStore(\"x\") end)\n\
+            local okds, errds = pcall(function() return game:GetService(\"DataStoreService\"):GetDataStore(\"x\"):GetAsync(\"k\") end)\n\
             print(okds, string.find(tostring(errds), \"publish this place\") ~= nil)\n\
             print(typeof(NumberSequence.new(1)), typeof(Region3.new(Vector3.new(), Vector3.one)), ypcall ~= nil, version() ~= nil)\n");
         let text: Vec<String> = out
@@ -16785,7 +16878,7 @@ mod legacy_tests {
             print('wskick', pcall(function() workspace:Kick('x') end))\n\
             local tr = game:GetService('LocalizationService'):GetTranslatorForLocaleAsync('en-us')\n\
             print('tr', tr.ClassName, tr.LocaleId, tr:Translate(game, 'hi'), tr:GetPropertyChangedSignal('LocaleId'):Connect(print).Connected)\n\
-            print('ds', pcall(function() return game:GetService('DataStoreService'):GetDataStore('x') end))";
+            print('ds', pcall(function() return game:GetService('DataStoreService'):GetDataStore('x'):GetAsync('k') end))";
         let s = d.dom.insert(
             sss,
             InstanceBuilder::new("Script")

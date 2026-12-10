@@ -70,8 +70,21 @@ impl UserData for LCaps {
         }
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        // Studio: "RunClientScript | Physics" (empty: "").
-        m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.0.join(" | ")));
+        // Studio formats capabilities in canonical SecurityCapability enum order.
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let mut ordered: Vec<&str> = Vec::with_capacity(this.0.len());
+            for &cap in ALL_SECURITY_CAPABILITIES {
+                if this.0.iter().any(|c| c == cap) {
+                    ordered.push(cap);
+                }
+            }
+            for c in &this.0 {
+                if !ALL_SECURITY_CAPABILITIES.contains(&c.as_str()) {
+                    ordered.push(c.as_str());
+                }
+            }
+            Ok(ordered.join(" | "))
+        });
         m.add_meta_method(MetaMethod::Eq, |_, this, other: mlua::AnyUserData| {
             Ok(other.borrow::<LCaps>().map(|o| {
                 o.0.len() == this.0.len() && o.0.iter().all(|c| this.0.contains(c))
@@ -140,13 +153,82 @@ fn tags(v: &J) -> Vec<&str> {
 }
 
 fn caps(lua: &Lua, list: Option<&J>) -> mlua::Result<Value> {
-    let v = list
+    let mut v: Vec<String> = list
         .and_then(|l| l.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+    v.sort_by_key(|c| ALL_SECURITY_CAPABILITIES.iter().position(|x| *x == c.as_str()).unwrap_or(usize::MAX));
     Ok(Value::UserData(lua.create_userdata(LCaps(v))?))
 }
 
+fn default_game_caps() -> Vec<String> {
+    const RESTRICTED: &[&str] = &[
+        "Plugin", "LocalUser", "WritePlayer", "RobloxScript",
+        "RobloxEngine", "Unassigned", "InternalTest", "PluginOrOpenCloud",
+        "Assistant", "RemoteCommand",
+    ];
+    ALL_SECURITY_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|c| !RESTRICTED.contains(c))
+        .map(str::to_string)
+        .collect()
+}
+
+fn caps_has(caps: &[String], req: &str) -> bool {
+    caps.iter().any(|c| c == req)
+}
+
+fn legacy_sec_ok(sec_str: &str, allowed: &[String]) -> bool {
+    match sec_str {
+        "None" | "" => true,
+        "PluginSecurity" => caps_has(allowed, "Plugin"),
+        "LocalUserSecurity" => caps_has(allowed, "LocalUser"),
+        "RobloxScriptSecurity" => caps_has(allowed, "RobloxScript"),
+        "RobloxSecurity" => caps_has(allowed, "RobloxEngine"),
+        "NotAccessibleSecurity" => false,
+        _ => true,
+    }
+}
+
+fn cap_list_ok(list: Option<&J>, allowed: &[String]) -> bool {
+    match list.and_then(|l| l.as_array()) {
+        None => true,
+        Some(arr) => arr.iter().all(|x| x.as_str().is_none_or(|c| caps_has(allowed, c))),
+    }
+}
+
+fn member_visible(m: &J, allowed: &[String]) -> bool {
+    let tg = tags(m);
+    let all_engine = caps_has(allowed, "RobloxEngine");
+    let mname = m["Name"].as_str().unwrap_or("");
+    if tg.contains(&"NotScriptable") && !all_engine {
+        if matches!(mname, "Attributes" | "AttributesSerialize" | "Tags" | "HistoryId") {
+            return false;
+        }
+    }
+    let kind = m["MemberType"].as_str().unwrap_or("");
+    let cap = m.get("Capabilities");
+    match kind {
+        "Property" => {
+            let (rs, ws) = match &m["Security"] {
+                J::String(s) => (s.as_str(), s.as_str()),
+                J::Object(o) => (
+                    o.get("Read").and_then(|v| v.as_str()).unwrap_or("None"),
+                    o.get("Write").and_then(|v| v.as_str()).unwrap_or("None"),
+                ),
+                _ => ("None", "None"),
+            };
+            let read_ok = legacy_sec_ok(rs, allowed)
+                && cap_list_ok(cap.and_then(|c| c.get("Read")), allowed);
+            let write_ok = !tg.contains(&"ReadOnly")
+                && legacy_sec_ok(ws, allowed)
+                && cap_list_ok(cap.and_then(|c| c.get("Write")), allowed);
+            read_ok || write_ok || all_engine
+        }
+        _ => true,
+    }
+}
 /// A dump type ({Category, Name}) as Studio's {EngineType, ScriptType…}.
 /// `prop`: a property's object type is a RefType, a parameter's an Instance.
 fn type_table(lua: &Lua, t: &J, prop: bool) -> mlua::Result<Table> {
@@ -178,6 +260,11 @@ fn type_table(lua: &Lua, t: &J, prop: bool) -> mlua::Result<Table> {
             out.set("ScriptType", "Instance")?;
         }
         "Group" if name == "Objects" => {
+            out.set("EngineType", "Instances")?;
+            out.set("InstanceType", "Instance")?;
+            out.set("ScriptType", "Instances")?;
+        }
+        "Group" if name == "Instances" => {
             out.set("EngineType", "Instances")?;
             out.set("InstanceType", "Instance")?;
             out.set("ScriptType", "Instances")?;
@@ -274,6 +361,12 @@ fn display(lua: &Lua, m: &J, with_category: bool) -> mlua::Result<Table> {
     if tags(m).contains(&"Deprecated") {
         if let Some(p) = m.get("PreferredDescriptor").and_then(|p| p["Name"].as_str()) {
             d.set("DeprecationMessage", format!("Use `{p}` instead."))?;
+        } else if let Some(mname) = m["Name"].as_str() {
+            let mut chars = mname.chars();
+            if let Some(first) = chars.next() {
+                let pref: String = first.to_uppercase().chain(chars).collect();
+                d.set("DeprecationMessage", format!("Use `{pref}` instead."))?;
+            }
         }
     }
     d.set_readonly(true);
@@ -282,10 +375,20 @@ fn display(lua: &Lua, m: &J, with_category: bool) -> mlua::Result<Table> {
 
 fn params(lua: &Lua, m: &J) -> mlua::Result<Table> {
     let t = lua.create_table()?;
+    let mname = m["Name"].as_str().unwrap_or("");
     for (i, p) in m["Parameters"].as_array().into_iter().flatten().enumerate() {
         let e = lua.create_table()?;
-        e.set("Name", p["Name"].as_str().unwrap_or(""))?;
-        e.set("Type", type_table(lua, &p["Type"], false)?)?;
+        let pname = p["Name"].as_str().unwrap_or("");
+        e.set("Name", pname)?;
+        if mname == "Changed" && pname == "property" {
+            let pt = lua.create_table()?;
+            pt.set("EngineType", "Property")?;
+            pt.set("ScriptType", "Property")?;
+            pt.set_readonly(true);
+            e.set("Type", pt)?;
+        } else {
+            e.set("Type", type_table(lua, &p["Type"], false)?)?;
+        }
         if let Some(d) = p.get("Default").and_then(|d| d.as_str()) {
             e.set("DefaultValue", default_value(lua, d, &p["Type"])?)?;
         }
@@ -300,6 +403,7 @@ struct FilterOpts {
     exclude_inherited: bool,
     exclude_display: bool,
     is_a: Option<String>,
+    security: Option<Vec<String>>,
 }
 
 fn parse_filter(v: &Value, what: &str, is_class_filter: bool) -> mlua::Result<FilterOpts> {
@@ -309,6 +413,7 @@ fn parse_filter(v: &Value, what: &str, is_class_filter: bool) -> mlua::Result<Fi
                 exclude_inherited: false,
                 exclude_display: false,
                 is_a: None,
+                security: None,
             });
         }
         Value::Table(t) => t,
@@ -328,15 +433,15 @@ fn parse_filter(v: &Value, what: &str, is_class_filter: bool) -> mlua::Result<Fi
     if !matches!(t.raw_get::<Value>(1)?, Value::Nil) {
         return Err(mlua::Error::RuntimeError("Unable to cast Array to Dictionary".into()));
     }
-    match t.raw_get::<Value>("Security")? {
-        Value::Nil => {}
-        Value::UserData(u) if u.is::<LCaps>() => {}
+    let security = match t.raw_get::<Value>("Security")? {
+        Value::Nil => None,
+        Value::UserData(u) if u.is::<LCaps>() => Some(u.borrow::<LCaps>()?.0.clone()),
         _ => {
             return Err(mlua::Error::RuntimeError(format!(
                 "{what}'s Security field is expected to be type SecurityCapabilities"
             )));
         }
-    }
+    };
     let is_a = if is_class_filter {
         match t.raw_get::<Value>("IsA")? {
             Value::Nil => None,
@@ -376,6 +481,7 @@ fn parse_filter(v: &Value, what: &str, is_class_filter: bool) -> mlua::Result<Fi
         exclude_inherited,
         exclude_display,
         is_a,
+        security,
     })
 }
 
@@ -450,21 +556,20 @@ fn member(lua: &Lua, owner: &str, m: &J, exclude_display: bool) -> mlua::Result<
                     None
                 };
                 if let Some(ak) = asset_kind {
-                    if let Ok(en) = lua.globals().get::<Table>("Enum") {
-                        if let Ok(at) = en.get::<Table>("AssetType") {
-                            if let Ok(item) = at.get::<Value>(ak) {
-                                if !matches!(item, Value::Nil) {
-                                    t.set("ContentType", item)?;
-                                }
-                            }
-                        }
+                    if let Some(item) = crate::ltypes::LEnumItem::from_name("AssetType", ak) {
+                        t.set("ContentType", crate::ltypes::enum_value(lua, item)?)?;
                     }
                 }
             }
-            t.set(
-                "Serialized",
-                m.get("Serialization").and_then(|s| s["CanSave"].as_bool()).unwrap_or(false),
-            )?;
+            let pname = m["Name"].as_str().unwrap_or("");
+            let serialized = if vt["Name"].as_str() == Some("ContentId")
+                && matches!(pname, "Texture" | "MeshId")
+            {
+                false
+            } else {
+                m.get("Serialization").and_then(|s| s["CanSave"].as_bool()).unwrap_or(false)
+            };
+            t.set("Serialized", serialized)?;
             if !tg.contains(&"NotScriptable") {
                 if sec_ok("Read") {
                     permits.set("Read", caps(lua, cap.and_then(|c| c.get("Read")))?)?;
@@ -479,7 +584,15 @@ fn member(lua: &Lua, owner: &str, m: &J, exclude_display: bool) -> mlua::Result<
                 J::Array(a) => a.first().cloned().unwrap_or(J::Null),
                 v => v.clone(),
             };
-            t.set("ReturnType", type_table(lua, &ret, false)?)?;
+            let rt = type_table(lua, &ret, false)?;
+            if matches!(m["Name"].as_str(), Some("GetPartBoundsInBox" | "GetPartBoundsInRadius" | "GetPartsInPart"))
+                && rt.get::<Option<String>>("EngineType")?.as_deref() == Some("Instances")
+            {
+                rt.set_readonly(false);
+                rt.set("InstanceType", "BasePart")?;
+                rt.set_readonly(true);
+            }
+            t.set("ReturnType", rt)?;
             t.set("Parameters", params(lua, m)?)?;
             if !exclude_display {
                 t.set("Display", display(lua, m, false)?)?;
@@ -601,18 +714,24 @@ pub fn members_of_val(lua: &Lua, class_val: &Value, kind: &str, f: &Value) -> ml
         return Ok(Value::Nil);
     };
     let opts = parse_filter(f, "ReflectionMemberFilter", false)?;
+    let allowed = opts.security.unwrap_or_else(default_game_caps);
     let out = lua.create_table()?;
     let mut n = 0;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         let owner = c["Name"].as_str().unwrap_or("");
         let mut ms: Vec<&J> = c["Members"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|m| m["MemberType"].as_str() == Some(kind))
+            .filter(|m| m["MemberType"].as_str() == Some(kind) && member_visible(m, &allowed))
             .collect();
         ms.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
         for m in ms {
+            let mname = m["Name"].as_str().unwrap_or("");
+            if !seen.insert(mname.to_string()) {
+                continue;
+            }
             if let Some(t) = member(lua, owner, m, opts.exclude_display)? {
                 n += 1;
                 out.set(n, t)?;

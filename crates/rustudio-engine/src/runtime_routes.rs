@@ -206,7 +206,8 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
     // dump don't list (a place from a newer Studio, an internal class) still
     // has IsA, FindFirstChild, … [Roblox docs: Instance].
     let known = rustudio_core::doc::db().classes.contains_key(class.as_str())
-        || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(class.as_str()));
+        || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(class.as_str()))
+        || class.as_str() == "FeatureMatchingService";
     let hidden = prop_hidden_from_scripts(class.as_str(), key);
     let class = if known { class } else { ustr("Instance") };
     let c = class.as_str();

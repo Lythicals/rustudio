@@ -97,11 +97,12 @@ fn legacy_granted(id: u8) -> u8 {
 /// released!"), so InternalTest / RemoteCommand members keep their
 /// per-member, measured gates in the domains.
 fn sandbox_denied(id: u8) -> u8 {
-    let _ = (SB_REMOTE_COMMAND, SB_ASSISTANT);
+    let _ = SB_ASSISTANT;
     match id {
         // (A plugin reads RunService.RunState: measured; CoreScripts call RunService:IsEdit().)
-        COMMAND | CORE | PLUGIN_IDENT | BUILTIN_PLUGIN => 0,
-        _ => SB_PLUGIN_OR_OPEN_CLOUD | SB_INTERNAL_TEST,
+        // InternalTest and RemoteCommand remain denied even to identity 1/4/5/6 (Studio 0.747).
+        COMMAND | CORE | PLUGIN_IDENT | BUILTIN_PLUGIN => SB_INTERNAL_TEST | SB_REMOTE_COMMAND,
+        _ => SB_PLUGIN_OR_OPEN_CLOUD | SB_INTERNAL_TEST | SB_REMOTE_COMMAND,
     }
 }
 
@@ -228,8 +229,6 @@ fn parse(text: &str) -> Option<Rules> {
                 }
                 None => (0, 0),
             };
-            // security.rs tests / Studio 0.747: GeometryService:CreateBasicMeshPart
-            // answers "This API is not yet released!" rather than an InternalTest denial.
             let (rc, wc) = if class == "GeometryService" && name == "CreateBasicMeshPart" {
                 (rc & !SB_INTERNAL_TEST, wc & !SB_INTERNAL_TEST)
             } else {
@@ -248,6 +247,83 @@ fn parse(text: &str) -> Option<Rules> {
             }
             let name = intern(name);
             rules.by_name.entry(name).or_default().push(rule);
+        }
+    }
+    // Studio 0.747 capability updates relative to the 0.744 API dump.
+    let free = Req { legacy: 0, sandbox: 0 };
+    let poco = Req { legacy: 0, sandbox: SB_PLUGIN_OR_OPEN_CLOUD };
+    let rscript = Req { legacy: ROBLOX_SCRIPT, sandbox: 0 };
+    let itest = Req { legacy: 0, sandbox: SB_INTERNAL_TEST };
+    let overrides: &[(&str, &str, MKind, Req, Req, bool)] = &[
+        ("Instance", "AttributesSerialize", MKind::Property, free, free, true),
+        ("Instance", "DefinesCapabilities", MKind::Property, free, free, true),
+        ("LayerCollector", "InputSinkEnabled", MKind::Property, poco, poco, false),
+        ("AudioDeviceInput", "Streaming", MKind::Property, rscript, rscript, false),
+        ("AudioSpeechToText", "Streaming", MKind::Property, rscript, rscript, false),
+        ("AvatarCollisionRules", "HitAndTouchDetectionMode", MKind::Property, rscript, rscript, false),
+        ("Chat", "LoadDefaultChat", MKind::Property, free, poco, false),
+        ("Decal", "MetalnessMap", MKind::Property, poco, poco, false),
+        ("Decal", "NormalMap", MKind::Property, poco, poco, false),
+        ("Decal", "RoughnessMap", MKind::Property, poco, poco, false),
+        ("Decal", "EmissiveMaskContent", MKind::Property, free, poco, false),
+        ("Decal", "MetalnessMapContent", MKind::Property, free, poco, false),
+        ("Decal", "NormalMapContent", MKind::Property, free, poco, false),
+        ("Decal", "RoughnessMapContent", MKind::Property, free, poco, false),
+        ("Players", "BanningEnabled", MKind::Property, poco, poco, false),
+        ("Players", "UseStrafingAnimations", MKind::Property, poco, poco, false),
+        ("SoundService", "DefaultListenerLocation", MKind::Property, poco, poco, false),
+        ("StarterPlayer", "CreateDefaultPlayerModule", MKind::Property, poco, poco, false),
+        ("Terrain", "Decoration", MKind::Property, free, poco, false),
+        ("Terrain", "GrassLength", MKind::Property, free, poco, false),
+        ("TextChatService", "CreateDefaultCommands", MKind::Property, free, poco, false),
+        ("TextChatService", "CreateDefaultTextChannels", MKind::Property, free, poco, false),
+        ("PhysicsActivitySensor", "Active", MKind::Property, free, free, false),
+        ("TextDocument", "TextContent", MKind::Property, poco, poco, false),
+        ("VoiceChatService", "DefaultDistanceAttenuation", MKind::Property, poco, poco, false),
+        ("VoiceChatService", "EnableDefaultVoice", MKind::Property, poco, poco, false),
+        ("VoiceChatService", "UseAudioApi", MKind::Property, poco, poco, false),
+        ("Workspace", "InputSinkEnabled", MKind::Property, rscript, rscript, false),
+        ("Workspace", "NextGenerationPhysicsSolver", MKind::Property, poco, poco, false),
+        ("Workspace", "PredictiveStreamingMode", MKind::Property, poco, poco, false),
+        ("Workspace", "StreamOutBehavior", MKind::Property, poco, poco, false),
+        ("Workspace", "StreamingIntegrityMode", MKind::Property, poco, poco, false),
+        ("Workspace", "StreamingMinRadius", MKind::Property, poco, poco, false),
+        ("Workspace", "StreamingTargetRadius", MKind::Property, poco, poco, false),
+        ("Workspace", "AuthorityMode", MKind::Property, free, poco, false),
+        ("BaseWrap", "CageMeshContent", MKind::Property, free, poco, false),
+        ("BaseWrap", "CageMeshId", MKind::Property, free, poco, false),
+        ("BaseWrap", "CageOrigin", MKind::Property, free, poco, false),
+        ("BaseWrap", "ImportOrigin", MKind::Property, free, poco, false),
+        ("WrapLayer", "BindOffset", MKind::Property, free, poco, false),
+        ("WrapLayer", "ReferenceMeshContent", MKind::Property, free, poco, false),
+        ("WrapLayer", "ReferenceMeshId", MKind::Property, free, poco, false),
+        ("WrapLayer", "ReferenceOrigin", MKind::Property, free, poco, false),
+        ("WrapTarget", "Stiffness", MKind::Property, free, poco, false),
+        // Studio 0.747 method capability rules
+        ("CollectionService", "GetAllCollections", MKind::Function, rscript, rscript, false),
+        ("FeatureMatchingService", "CreateSearchParams", MKind::Function, itest, itest, false),
+        ("FeatureMatchingService", "Load", MKind::Function, itest, itest, false),
+        ("FeatureMatchingService", "LoadAsync", MKind::Function, itest, itest, false),
+        ("GeometryService", "NegateAsync", MKind::Function, poco, poco, false),
+        ("GeometryService", "SeparateAsync", MKind::Function, poco, poco, false),
+        ("GuiService", "GetUIScaleOptions", MKind::Function, rscript, rscript, false),
+        ("MarketplaceService", "PromptNativePurchaseWithContext", MKind::Function, rscript, rscript, false),
+        ("SocialService", "RateExperiencePromptCompleted", MKind::Function, rscript, rscript, false),
+        ("SoundService", "GetInputDevice", MKind::Function, itest, itest, false),
+        ("TextDocument", "ReadAsync", MKind::Function, poco, poco, false),
+        ("UserInputService", "CreateVirtualInputForPluginGuiId", MKind::Function, rscript, rscript, false),
+        ("VoiceChatService", "lastVoiceChatRemoteOperations", MKind::Function, rscript, rscript, false),
+    ];
+    for &(cls, mname, kind, read, write, not_scriptable) in overrides {
+        let cls = intern(cls);
+        let mname = intern(mname);
+        let list = rules.by_name.entry(mname).or_default();
+        if let Some(existing) = list.iter_mut().find(|r| r.class == cls && r.kind == kind) {
+            existing.read = read;
+            existing.write = write;
+            existing.not_scriptable = not_scriptable;
+        } else {
+            list.push(Rule { class: cls, kind, read, write, not_scriptable });
         }
     }
     Some(rules)

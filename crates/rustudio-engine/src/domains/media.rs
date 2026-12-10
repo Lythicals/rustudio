@@ -348,6 +348,7 @@ impl NodeLists {
 enum Load {
     Fetch(u64, bool),
     Decode(std::sync::mpsc::Receiver<Result<Arc<Pcm>, String>>),
+    NextFrame(Arc<Pcm>),
     #[cfg(target_arch = "wasm32")]
     Vfs(bool),
 }
@@ -731,7 +732,18 @@ fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
     // returns [verified: matches Roblox]. Legacy Sound readiness is polled
     // by the frame loop.
     // --fixed-dt decodes here so a run repeats frame for frame.
-    let sync = if rustudio_core::sim_clock::on() { bytes.len() < 1 << 21 } else { eager && take_sync_decode(bytes.len()) };
+    let sim = rustudio_core::sim_clock::on();
+    if !eager && bytes.len() < 1 << 21 {
+        return match crate::audio::decode_pcm(&bytes) {
+            Ok(p) => {
+                let p = Arc::new(p);
+                pcm_store(id, p.clone());
+                Got::Pending(Load::NextFrame(p))
+            }
+            Err(e) => Got::Failed(e),
+        };
+    }
+    let sync = if sim { bytes.len() < 1 << 21 } else { eager && take_sync_decode(bytes.len()) };
     if sync {
         return match crate::audio::decode_pcm(&bytes) {
             Ok(p) => {
@@ -802,6 +814,7 @@ fn poll_fetch(id: &str, asset: u64, eager: bool) -> Got {
 fn poll_load(id: &str, l: Load) -> Got {
     match l {
         Load::Fetch(a, eager) => poll_fetch(id, a, eager),
+        Load::NextFrame(p) => Got::Ready(p),
         Load::Decode(rx) => match rx.try_recv() {
             Ok(Ok(p)) => Got::Ready(p),
             Ok(Err(e)) => Got::Failed(e),
@@ -1098,7 +1111,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     // Studio's clamps.
     if let Some((_, _, lo, hi)) = CLAMPS.iter().find(|(c, p, _, _)| *c == class && *p == key) {
         if let Some(n) = crate::ltypes::num(value) {
-            let c = (n as f32).clamp(*lo, *hi);
+            let c = if class == "AudioPlayer" && matches!(key, "Volume" | "PlaybackSpeed") && n.is_nan() {
+                1.0
+            } else {
+                (n as f32).clamp(*lo, *hi)
+            };
             let Some((canon, dt, ro)) = prop_desc(class, key) else { return Ok(false) };
             if ro {
                 return Ok(false);
@@ -1126,7 +1143,6 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         ("AudioPlayer", "Asset" | "AudioContent" | "AssetId") => {
             ensure_player(lua, r)?;
-            // Store first (normal path), then load: the hook stores it itself.
             let Some((canon, dt, _)) = prop_desc(class, key) else { return Ok(false) };
             let existing = world(lua)?.d().prop(r, canon);
             let (ty, en) = match &dt {
@@ -1134,8 +1150,49 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 _ => return Ok(false),
             };
             let v = lua_to_variant(key, value, ty, en, existing.as_ref())?;
-            store_prop(lua, r, canon, v)?;
-            asset_changed(lua, r)?;
+            let uri = match &v {
+                Variant::String(s) => s.clone(),
+                Variant::ContentId(c) => c.as_str().to_string(),
+                Variant::Content(c) => c.as_uri().unwrap_or("").to_string(),
+                _ => String::new(),
+            };
+            {
+                let mut w = world(lua)?;
+                if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+                    i.properties.insert(ustr("Asset"), Variant::String(uri.clone()));
+                    i.properties.insert(ustr("AssetId"), Variant::ContentId(uri.clone().into()));
+                    i.properties.insert(
+                        ustr("AudioContent"),
+                        Variant::Content(if uri.is_empty() {
+                            rbx_dom_weak::types::Content::none()
+                        } else {
+                            rbx_dom_weak::types::Content::from(uri.clone())
+                        }),
+                    );
+                }
+                w.dm().mark_prop(r, ustr(canon));
+                w.record(RepOp::Prop(r, canon.to_string()));
+            }
+            {
+                let mut m = media(lua)?;
+                let p = m.players.entry(r).or_default();
+                p.pcm = None;
+                p.loading = None;
+                p.failed = false;
+                p.asset.clear();
+            }
+            {
+                let mut w = world(lua)?;
+                if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+                    i.properties.insert(ustr("IsReady"), Variant::Bool(false));
+                    i.properties.insert(ustr("TimeLength"), Variant::Float64(0.0));
+                }
+                for prop in ["IsReady", "TimeLength", "AssetId", "Asset", "AudioContent"] {
+                    w.fire(r, "Changed", vec![Value::String(lua.create_string(prop)?)]);
+                    w.fire(r, &format!("Changed:{prop}"), vec![]);
+                }
+            }
+            asset_changed_opts(lua, r, true)?;
             Ok(true)
         }
         ("AudioPlayer", "IsPlaying") => {
@@ -1147,8 +1204,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         ("AudioPlayer", "TimePosition") => {
             ensure_player(lua, r)?;
             if let Some(n) = crate::ltypes::num(value) {
+                if n.is_nan() {
+                    return Ok(true);
+                }
                 if let Some(p) = media(lua)?.players.get_mut(&r) {
-                    p.pos = n.max(0.0);
+                    p.pos = n;
                     p.reset_next = false;
                 }
             }
@@ -1307,8 +1367,27 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
         w.record(RepOp::Prop(r, key.to_string()));
     }
     if !same {
+        let was_conn = media(lua)?.wires.get(&r).is_some_and(|w| w.connected);
         validate(lua, r, true)?;
-        sync_wire(lua, r)?;
+        let now_conn = connected_now(lua, r)?;
+        let (wire_in, both_ends_in) = {
+            let w = world(lua)?;
+            let d = w.d();
+            let (s, t) = wire_refs(d, r);
+            (in_dm(d, r), s.is_some_and(|x| in_dm(d, x)) && t.is_some_and(|x| in_dm(d, x)))
+        };
+        let synced = sync_wire_inner(lua, r, true)?;
+        if wire_in && !synced {
+            // Studio fires Changed("Connected") on wire property updates even when
+            // Connected remains false: twice when one end is nil (detached side),
+            // once when both ends are in DM but rejected (bad pin / loop / duplicate).
+            let count = if !was_conn && !now_conn && both_ends_in { 1 } else { 2 };
+            let mut w = world(lua)?;
+            for _ in 0..count {
+                w.fire(r, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                w.fire(r, "Changed:Connected", vec![]);
+            }
+        }
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
         w.fire(r, &format!("Changed:{key}"), vec![]);
@@ -1492,13 +1571,18 @@ fn connected_now(lua: &Lua, wire: Ref) -> mlua::Result<bool> {
 
 /// Brings a wire's Connected up to date, firing WiringChanged on a change.
 fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
+    let _ = sync_wire_inner(lua, wire, false)?;
+    Ok(())
+}
+
+fn sync_wire_inner(lua: &Lua, wire: Ref, from_prop_write: bool) -> mlua::Result<bool> {
     let now = connected_now(lua, wire)?;
-    let new_ends = if now {
+    let (new_ends, both_ends_in) = {
         let w = world(lua)?;
-        let (s, sn, t, tn) = wire_ends(w.d(), wire);
-        s.zip(t).map(|(s, t)| (s, sn, t, tn))
-    } else {
-        None
+        let d = w.d();
+        let (s, sn, t, tn) = wire_ends(d, wire);
+        let both = s.is_some_and(|x| in_dm(d, x)) && t.is_some_and(|x| in_dm(d, x));
+        (if now { s.zip(t).map(|(s, t)| (s, sn, t, tn)) } else { None }, both)
     };
     let (prev_conn, prev_ends) = {
         let mut m = media(lua)?;
@@ -1506,7 +1590,7 @@ fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
         (rec.connected, rec.ends.clone())
     };
     if prev_conn == now && prev_ends == new_ends {
-        return Ok(());
+        return Ok(false);
     }
     {
         let mut m = media(lua)?;
@@ -1525,8 +1609,11 @@ fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
             w.fire(s, "WiringChanged", vec![Value::Boolean(false), snv, wv.clone(), tv]);
             w.fire(t, "WiringChanged", vec![Value::Boolean(false), tnv, wv.clone(), sv]);
             if !now {
-                w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
-                w.fire(wire, "Changed:Connected", vec![]);
+                let count = if from_prop_write && !both_ends_in { 2 } else { 1 };
+                for _ in 0..count {
+                    w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                    w.fire(wire, "Changed:Connected", vec![]);
+                }
             }
         }
     }
@@ -1539,9 +1626,13 @@ fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
             w.fire(wire, "Changed:Connected", vec![]);
             w.fire(s, "WiringChanged", vec![Value::Boolean(true), snv, wv.clone(), tv]);
             w.fire(t, "WiringChanged", vec![Value::Boolean(true), tnv, wv, sv]);
+            if from_prop_write {
+                w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                w.fire(wire, "Changed:Connected", vec![]);
+            }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Finds wires and audio nodes in the DataModel (at most once per frame
@@ -1689,15 +1780,17 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
                 continue;
             }
             let (s, sn, t, tn) = wire_ends(d, w);
-            if (is_out_pin && s == Some(this) && sn == pin)
-                || (is_in_pin && t == Some(this) && tn == pin)
-            {
-                cand.push(w);
+            if is_out_pin && s == Some(this) && sn == pin {
+                let other_in = t.is_some_and(|x| in_dm(d, x));
+                cand.push((w, !other_in));
+            } else if is_in_pin && t == Some(this) && tn == pin {
+                let other_in = s.is_some_and(|x| in_dm(d, x));
+                cand.push((w, !other_in));
             }
         }
         drop(wd);
-        for w in cand {
-            if connected_now(lua, w)? {
+        for (w, single_ended) in cand {
+            if single_ended || connected_now(lua, w)? {
                 out.push(w);
             }
         }
@@ -1727,38 +1820,43 @@ fn ensure_player(lua: &Lua, r: Ref) -> mlua::Result<()> {
 }
 
 fn asset_changed(lua: &Lua, r: Ref) -> mlua::Result<()> {
-    let id = {
+    asset_changed_opts(lua, r, false)
+}
+
+fn asset_changed_opts(lua: &Lua, r: Ref, force_defer: bool) -> mlua::Result<()> {
+    let (id, auto_load, inside) = {
         let w = world(lua)?;
         let d = w.d();
         let a = pstr(d, r, "Asset");
-        if a.is_empty() { pstr(d, r, "AudioContent") } else { a }
+        let id = if a.is_empty() { pstr(d, r, "AudioContent") } else { a };
+        (id, pb(d, r, "AutoLoad", true), in_dm(d, r))
     };
-    let changed = {
+    let (changed, is_playing) = {
         let mut m = media(lua)?;
         let p = m.players.entry(r).or_default();
+        let playing = p.playing;
         if p.asset == id && (p.pcm.is_some() || p.loading.is_some() || p.failed) {
-            false
+            (false, playing)
         } else {
             let had = p.pcm.is_some();
             p.asset = id.clone();
             p.pcm = None;
             p.loading = None;
             p.failed = false;
-            had
+            (had, playing)
         }
     };
     if changed {
-        // Studio: IsReady false, TimeLength 0 (Changed both).
         store_prop(lua, r, "IsReady", Variant::Bool(false))?;
         store_prop(lua, r, "TimeLength", Variant::Float64(0.0))?;
     }
-    // Studio loads an AudioPlayer's asset once it's in the DataModel: a
-    // Clone() not yet parented reads IsReady false, TimeLength 0 (Laser
-    // Tag's playSoundFromSource clones, measured 2026-11-12).
-    if id.trim().is_empty() || !in_dm(world(lua)?.d(), r) {
+    if id.trim().is_empty() || !inside || (!auto_load && !is_playing) {
         return Ok(());
     }
-    let got = start_load(&id, true);
+    let got = match start_load(&id, false) {
+        Got::Ready(p) if force_defer => Got::Pending(Load::NextFrame(p)),
+        other => other,
+    };
     finish_load(lua, r, got)
 }
 
@@ -1811,16 +1909,25 @@ fn set_playing(lua: &Lua, r: Ref, on: bool) -> mlua::Result<()> {
         prev
     };
     if on {
-        // Starting at or past the end goes back to the start.
+        // Starting at or past the end goes back to the start; starting below
+        // PlaybackRegion.Min is snapped on the next mixer step (Studio keeps
+        // TimePosition unchanged synchronously inside Play()).
         let (start, end) = {
             let w = world(lua)?;
             let m = media(lua)?;
             region(w.d(), r, m.players.get(&r).and_then(|p| p.pcm.as_ref()).map(|p| p.len_secs()))
         };
         if let Some(p) = media(lua)?.players.get_mut(&r) {
-            if p.pcm.is_some() && (p.pos >= end || p.pos < start) {
+            if p.pcm.is_some() && p.pos >= end {
                 p.pos = start;
             }
+        }
+        let need_load = media(lua)?
+            .players
+            .get(&r)
+            .is_some_and(|p| p.pcm.is_none() && p.loading.is_none() && !p.failed);
+        if need_load {
+            asset_changed_opts(lua, r, true)?;
         }
     }
     if was_playing == on {
@@ -2628,6 +2735,9 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
             }
             if !p.playing || p.pcm.is_none() || !in_dm(d, r) {
                 continue;
+            }
+            if p.pos < play.0 {
+                p.pos = play.0;
             }
             let speed = pd(d, r, "PlaybackSpeed", 1.0).max(0.0);
             p.pos += dt * speed;

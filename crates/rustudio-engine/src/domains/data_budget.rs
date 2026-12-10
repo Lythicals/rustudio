@@ -85,11 +85,61 @@ pub fn call(lua: &Lua, name: &str, args: &MultiValue) -> Option<mlua::Result<Mul
         return None;
     }
     Some((|| {
-        let v = args
-            .get(1)
-            .filter(|v| !matches!(v, Value::Nil))
-            .ok_or_else(|| error("Argument 1 missing or nil"))?;
-        let item = crate::ltypes::enum_arg(Some(v), "DataStoreRequestType", "GetAsync")?;
+        let parse_req_type = |v: Option<&Value>| -> mlua::Result<crate::ltypes::LEnumItem> {
+            let v = v
+                .filter(|v| !matches!(v, Value::Nil))
+                .ok_or_else(|| error("Argument 1 missing or nil"))?;
+            if let Value::UserData(u) = v {
+                if let Ok(e) = u.borrow::<crate::ltypes::LEnumItem>() {
+                    if e.enum_type != "DataStoreRequestType" {
+                        return Err(error(format!(
+                            "Unable to cast {} to DataStoreRequestType",
+                            e.enum_type
+                        )));
+                    }
+                    return Ok(e.clone());
+                }
+            }
+            crate::ltypes::enum_arg(Some(v), "DataStoreRequestType", "GetAsync")
+        };
+        if name == "GetRequestBudgetForRequestType" {
+            let item = parse_req_type(args.get(1))?;
+            let i = item.value as usize;
+            if i > 16 {
+                return Err(error(
+                    "GetRequestBudgetForRequestType: Unknown request type.",
+                ));
+            }
+            let (time, players) = context(lua);
+            let mut b = lua.app_data_mut::<Budget>().unwrap();
+            b.refresh(time, players);
+            return Ok(MultiValue::from_vec(vec![crate::lua_int(
+                b.get(i, players) as i64,
+            )]));
+        }
+        // Studio binds SetRateLimitForRequestType args right-to-left (3, 2, 1).
+        let parse_int = |index: usize| -> mlua::Result<f32> {
+            match args.get(index) {
+                None | Some(Value::Nil) => Err(error(format!("Argument {index} missing or nil"))),
+                Some(Value::Number(n)) => Ok(n.trunc() as f32),
+                Some(Value::Integer(n)) => Ok(*n as f32),
+                Some(Value::String(s)) => {
+                    let text = s.to_string_lossy();
+                    if let Ok(n) = text.trim().parse::<f64>() {
+                        Ok(n.trunc() as f32)
+                    } else {
+                        Err(error("Unable to cast string to int"))
+                    }
+                }
+                Some(other) => Err(error(format!(
+                    "Unable to cast {} to int",
+                    crate::cmeta::type_name(other)
+                ))),
+            }
+        };
+        let per = parse_int(3)?;
+        let base = parse_int(2)?;
+        let item = parse_req_type(args.get(1))?;
         let i = item.value as usize;
         if i > 16 {
             return Err(error(
@@ -99,20 +149,6 @@ pub fn call(lua: &Lua, name: &str, args: &MultiValue) -> Option<mlua::Result<Mul
         let (time, players) = context(lua);
         let mut b = lua.app_data_mut::<Budget>().unwrap();
         b.refresh(time, players);
-        if name == "GetRequestBudgetForRequestType" {
-            return Ok(MultiValue::from_vec(vec![crate::lua_int(
-                b.get(i, players) as i64,
-            )]));
-        }
-        let number = |index: usize| -> mlua::Result<f32> {
-            match args.get(index) {
-                Some(Value::Number(n)) => Ok(*n as f32),
-                Some(Value::Integer(n)) => Ok(*n as f32),
-                _ => Err(error(format!("Argument {index} missing or nil"))),
-            }
-        };
-        let base = number(2)?;
-        let per = number(3)?;
         if matches!(i, 2 | 5) {
             return Err(error(format!(
                 "SetRateLimitForRequestType: Does not apply to DataStoreRequestType.{}.",

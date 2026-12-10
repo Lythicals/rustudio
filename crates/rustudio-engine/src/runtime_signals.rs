@@ -741,6 +741,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
         Fallback,
     }
     let ancestry = rustudio_core::ukey!("AncestryChanged");
+    let has_sent = args.iter().any(super::table_copy::is_sent_arg);
     let plan = {
         let Ok(mut s) = signals(lua) else { return };
         let has_waiters = s.waiters.get(key).is_some_and(|w| !w.is_empty());
@@ -748,7 +749,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
             && s.destroyed_ancestry
                 .get(&key.0)
                 .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty());
-        if has_waiters || has_retired {
+        if has_sent || has_waiters || has_retired {
             FastPlan::Fallback
         } else {
             let count = s
