@@ -17,6 +17,7 @@
 //!   (`lua_setpointerencodekey`, as Roblox does) with a random key per VM.
 //! * collectgarbage/loadstring/version/require/task.cancel… as measured.
 
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use mlua::{ffi, Function, Lua, Table, Thread, Value};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
@@ -402,22 +403,28 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     utf8.raw_set(
         "graphemes",
         lua.create_function(|lua, (s, i, j): (mlua::LuaString, Option<i64>, Option<i64>)| {
-            let bytes = s.as_bytes().to_vec();
+            let bytes = s.as_bytes();
             let len = bytes.len() as i64;
-            let norm = |v: i64| if v < 0 { (len + v + 1).max(1) } else { v };
-            let start = norm(i.unwrap_or(1)).max(1) as usize;
-            let end = (norm(j.unwrap_or(len)).min(len)) as usize;
-            let text = String::from_utf8_lossy(&bytes[(start - 1).min(bytes.len())..end.max(start - 1)]).into_owned();
+            let norm = |v: i64| if v < 0 { len + v + 1 } else { v };
+            let start = norm(i.unwrap_or(1));
+            let end = norm(j.unwrap_or(len)).min(len);
             let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (off, c) in text.char_indices() {
-                let a = start + off;
-                let b = a + c.len_utf8() - 1;
-                match spans.last_mut() {
-                    Some(last) if extends(c) || text[..off].ends_with('\u{200D}') => last.1 = b,
-                    _ => spans.push((a, b)),
+            if start >= 0 && end >= 1 && start <= end {
+                // Studio returns whole clusters intersecting the byte range.
+                // Segment before applying it: a bound can cut a code point
+                // or fall inside a cluster without creating a new boundary.
+                let text = String::from_utf8_lossy(&bytes);
+                for (off, c) in text.char_indices() {
+                    let a = off + 1;
+                    let b = off + c.len_utf8();
+                    match spans.last_mut() {
+                        Some(last) if extends(c) || text[..off].ends_with('\u{200D}') => last.1 = b,
+                        _ if a as i64 > end => break,
+                        _ => spans.push((a, b)),
+                    }
                 }
             }
-            let mut it = spans.into_iter();
+            let mut it = spans.into_iter().skip_while(move |&(_, b)| (b as i64) < start);
             lua.create_function_mut(move |_, ()| {
                 Ok(match it.next() {
                     Some((a, b)) => (Some(a as i64), Some(b as i64)),
@@ -426,9 +433,21 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
             })
         })?,
     )?;
-    // (No Unicode tables in rustudio: text passes through unchanged.)
-    utf8.raw_set("nfcnormalize", lua.create_function(|_, s: mlua::LuaString| Ok(s))?)?;
-    utf8.raw_set("nfdnormalize", lua.create_function(|_, s: mlua::LuaString| Ok(s))?)?;
+    for (name, compose) in [("nfcnormalize", true), ("nfdnormalize", false)] {
+        let inner = lua.create_function(move |lua, s: mlua::LuaString| {
+            let Ok(text) = s.to_str() else {
+                let message = format!("{}String contains invalid UTF-8", crate::cmeta::LOCATED);
+                return Ok((false, lua.create_string(message)?));
+            };
+            let normalized = if compose {
+                ComposingNormalizerBorrowed::new_nfc().normalize(&text)
+            } else {
+                DecomposingNormalizerBorrowed::new_nfd().normalize(&text)
+            };
+            Ok((true, lua.create_string(normalized.as_bytes())?))
+        })?;
+        utf8.raw_set(name, crate::cmeta::wrap(lua, inner, true)?)?;
+    }
 
     // task.cancel refuses the running thread.
     let task: Table = g.raw_get("task")?;
@@ -1049,5 +1068,64 @@ mod tests {
             &[("Wrapper", wrapper), ("Inner", inner), ("Core", core)],
         );
         expect(&out, &["DONE true/Workspace/true/true"]);
+    }
+
+    #[test]
+    fn utf8_canonical_normalization_converts_between_forms() {
+        let src = r#"
+            local cases = {
+                {"accent", "e\u{0301}", "e\u{0301}", "\u{00E9}"},
+                {"Hangul", "\u{1100}\u{1161}\u{11A8}", "\u{1100}\u{1161}\u{11A8}", "\u{AC01}"},
+                {"ordering", "e\u{0315}\u{0301}", "e\u{0301}\u{0315}", "\u{00E9}\u{0315}"},
+            }
+            for _, case in cases do
+                local name, input, nfd, nfc = table.unpack(case)
+                print(name, utf8.nfcnormalize(input) == nfc, utf8.nfdnormalize(nfc) == nfd,
+                    utf8.nfdnormalize(input) == nfd)
+            end
+        "#;
+        assert_eq!(
+            run(Side::Server, &[("T", src)], &[]),
+            ["accent true true true", "Hangul true true true", "ordering true true true"]
+        );
+    }
+
+    #[test]
+    fn utf8_normalizers_reject_malformed_bytes_at_the_call_site() {
+        let src = concat!(
+            "local a, ea = pcall(function() return utf8.nfcnormalize('\\255') end)\n",
+            "local b, eb = pcall(function() return utf8.nfdnormalize('a\\226\\130') end)\n",
+            "for i, result in {{a, ea}, {b, eb}} do\n",
+            "    print(result[1], type(result[2]), ",
+            "tostring(result[2]):match(':' .. i .. ': String contains invalid UTF%-8$') ~= nil)\n",
+            "end",
+        );
+        for side in [Side::Server, Side::Client] {
+            assert_eq!(run(side, &[("T", src)], &[]), ["false string true", "false string true"]);
+        }
+    }
+
+    #[test]
+    fn utf8_grapheme_region_keeps_clusters_at_both_boundaries() {
+        let src = r#"
+            local text = "a\u{0301}bc"
+            local function spans(i, j)
+                local out = {}
+                for a, b in utf8.graphemes(text, i, j) do
+                    table.insert(out, a .. ":" .. b)
+                end
+                return table.concat(out, ",")
+            end
+            print("end", spans(1, 2))
+            print("start", spans(3, 4))
+            print("negative", spans(-4, -3))
+            print("empty", spans(4, 3) == "", spans(6, 6) == "", spans(-99, 2) == "")
+        "#;
+        for side in [Side::Server, Side::Client] {
+            assert_eq!(
+                run(side, &[("T", src)], &[]),
+                ["end 1:3", "start 1:3,4:4", "negative 1:3", "empty true true true"]
+            );
+        }
     }
 }
