@@ -268,7 +268,12 @@ pub fn call(
         .ok_or_else(|| {
             rt_err(format!("Unable to cast {} to Material", crate::runtime::ext::cast_type_name(&a1)))
         })?;
-        if name != "GetMaterialVariant" && matches!(material.name.as_str(), "Air" | "Water") {
+        if name != "GetMaterialVariant"
+            && matches!(
+                material.name.as_str(),
+                "Air" | "Water" | "Neon" | "Glass" | "ForceField"
+            )
+        {
             return Err(rt_err(format!(
                 "{name} failed: Material '{}' is not supported.",
                 material.name

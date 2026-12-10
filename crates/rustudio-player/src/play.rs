@@ -8037,8 +8037,11 @@ impl Game {
                     if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
                         let _ = run_bound.call::<()>(d());
                     }
+                    rustudio_engine::runtime::domains::gui_input::restyle_dt(&rt.lua, dt as f64);
+                    rt.dispatch();
                     rt.fire(rs, "RenderStepped", vec![d()]);
                     rt.fire(rs, "PreRender", vec![d()]);
+                    rustudio_engine::runtime::domains::gui_input::flush_style_signals(&rt.lua);
                     rt.dispatch();
                     if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
                         w.time = t;
@@ -9065,7 +9068,7 @@ mod client_start_order_tests {
             _G.st = { a = a, b = b, fa = fa, fb = fb }
         "##);
         tick(&mut game, 3);
-        client(&mut game, "local s = _G.st assert(s.fa.BackgroundTransparency == 0.5 and s.fb.BackgroundTransparency == 0.5)");
+        client(&mut game, "local s = _G.st assert(s.fa:GetStyled('BackgroundTransparency') == 0.5 and s.fb:GetStyled('BackgroundTransparency') == 0.5)");
         client(&mut game, r#"
             local s = _G.st
             s.new = Instance.new("Frame") s.new:AddTag("big") s.new.Parent = s.a
@@ -9074,22 +9077,22 @@ mod client_start_order_tests {
         tick(&mut game, 3);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.new.BackgroundTransparency == 0.5, "new tagged frame: " .. s.new.BackgroundTransparency)
-            assert(s.plain.BackgroundTransparency == 0, "plain frame: " .. s.plain.BackgroundTransparency)
+            assert(s.new:GetStyled("BackgroundTransparency") == 0.5, "new tagged frame: " .. s.new:GetStyled("BackgroundTransparency"))
+            assert(s.plain:GetStyled("BackgroundTransparency") == 0, "plain frame: " .. s.plain:GetStyled("BackgroundTransparency"))
             s.plain.Name = "Named"
             s.fa:RemoveTag("big")
         "#);
         tick(&mut game, 3);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.plain.BackgroundTransparency == 0.25, "renamed frame: " .. s.plain.BackgroundTransparency)
-            assert(s.fa.BackgroundTransparency == 0, "untagged frame: " .. s.fa.BackgroundTransparency)
-            assert(s.fb.BackgroundTransparency == 0.5 and s.new.BackgroundTransparency == 0.5)
+            assert(s.plain:GetStyled("BackgroundTransparency") == 0.25, "renamed frame: " .. s.plain:GetStyled("BackgroundTransparency"))
+            assert(s.fa:GetStyled("BackgroundTransparency") == 0, "untagged frame: " .. s.fa:GetStyled("BackgroundTransparency"))
+            assert(s.fb:GetStyled("BackgroundTransparency") == 0.5 and s.new:GetStyled("BackgroundTransparency") == 0.5)
             s.new:Destroy()
             s.fa:AddTag("big")
         "#);
         tick(&mut game, 3);
-        client(&mut game, "local s = _G.st assert(s.fa.BackgroundTransparency == 0.5 and s.fb.BackgroundTransparency == 0.5)");
+        client(&mut game, "local s = _G.st assert(s.fa:GetStyled('BackgroundTransparency') == 0.5 and s.fb:GetStyled('BackgroundTransparency') == 0.5)");
     }
 
     /// What a script builds during a frame (React mounts rows from the
@@ -9123,7 +9126,7 @@ mod client_start_order_tests {
             _G.seen = {}
             local function row(key)
                 local f = Instance.new("Frame") f:AddTag("big") f.Parent = _G.st.g
-                rs.PreAnimation:Once(function() _G.seen[key] = f.BackgroundTransparency end)
+                rs.PreAnimation:Once(function() _G.seen[key] = f:GetStyled("BackgroundTransparency") end)
             end
             task.delay(0, function() row("timer") end)
             rs.RenderStepped:Once(function() row("render") end)
@@ -9177,9 +9180,9 @@ mod client_start_order_tests {
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0.25, "priority: " .. s.c.BackgroundTransparency)
-            assert(s.lab.TextTransparency == 0.5, "nested: " .. s.lab.TextTransparency)
-            assert(s.lab2.TextTransparency == 0 and s.plain.BackgroundTransparency == 0)
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.25, "priority: " .. s.c:GetStyled("BackgroundTransparency"))
+            assert(s.lab:GetStyled("TextTransparency") == 0.5, "nested: " .. s.lab:GetStyled("TextTransparency"))
+            assert(s.lab2:GetStyled("TextTransparency") == 0 and s.plain:GetStyled("BackgroundTransparency") == 0)
             s.plain:AddTag("dark")
             s.c:AddTag("dark")
             s.c:AddTag("round")
@@ -9187,8 +9190,8 @@ mod client_start_order_tests {
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.lab2.TextTransparency == 0.75, "descendant of a retagged frame: " .. s.lab2.TextTransparency)
-            assert(s.lab.TextTransparency == 0.75, "priority over nested: " .. s.lab.TextTransparency)
+            assert(s.lab2:GetStyled("TextTransparency") == 0.75, "descendant of a retagged frame: " .. s.lab2:GetStyled("TextTransparency"))
+            assert(s.lab:GetStyled("TextTransparency") == 0.75, "priority over nested: " .. s.lab:GetStyled("TextTransparency"))
             local corner = s.c:FindFirstChildOfClass("UICorner")
             assert(corner and corner.CornerRadius == UDim.new(0, 8), "pseudo child")
             s.c:RemoveTag("round")
@@ -9198,47 +9201,47 @@ mod client_start_order_tests {
         client(&mut game, r#"
             local s = _G.st
             local corner = s.c:FindFirstChildOfClass("UICorner")
-            local state = "UICorner=" .. tostring(corner and corner.Name) .. " BackgroundTransparency=" .. s.c.BackgroundTransparency
+            local state = "UICorner=" .. tostring(corner and corner.Name) .. " BackgroundTransparency=" .. s.c:GetStyled("BackgroundTransparency")
             assert(corner == nil, "pseudo child removed: " .. state)
-            assert(s.c.BackgroundTransparency == 0.875, "script override: " .. state)
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.875, "script override: " .. state)
             s.plain:AddTag("card")
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0.875, "override kept: " .. s.c.BackgroundTransparency)
-            assert(s.plain.BackgroundTransparency == 0.25, "newly matched: " .. s.plain.BackgroundTransparency)
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.875, "override kept: " .. s.c:GetStyled("BackgroundTransparency"))
+            assert(s.plain:GetStyled("BackgroundTransparency") == 0.25, "newly matched: " .. s.plain:GetStyled("BackgroundTransparency"))
             s.c.BackgroundTransparency = 0
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0.25, "default hands back: " .. s.c.BackgroundTransparency)
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.25, "default hands back: " .. s.c:GetStyled("BackgroundTransparency"))
             s.card2:SetProperty("BackgroundTransparency", 0.125)
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0.125 and s.plain.BackgroundTransparency == 0.125, "rule property changed")
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.125 and s.plain:GetStyled("BackgroundTransparency") == 0.125, "rule property changed")
             s.lab2.Parent = s.c
             s.c:RemoveTag("dark")
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.lab2.TextTransparency == 0.5, "moved under a card: " .. s.lab2.TextTransparency)
-            assert(s.lab.TextTransparency == 0.5, "ancestor untagged: " .. s.lab.TextTransparency)
+            assert(s.lab2:GetStyled("TextTransparency") == 0.5, "moved under a card: " .. s.lab2:GetStyled("TextTransparency"))
+            assert(s.lab:GetStyled("TextTransparency") == 0.5, "ancestor untagged: " .. s.lab:GetStyled("TextTransparency"))
             s.c:RemoveTag("card")
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0, "unmatched restores: " .. s.c.BackgroundTransparency)
-            assert(s.lab.TextTransparency == 0 and s.lab2.TextTransparency == 0, "nested unmatched")
+            assert(s.c:GetStyled("BackgroundTransparency") == 0, "unmatched restores: " .. s.c:GetStyled("BackgroundTransparency"))
+            assert(s.lab:GetStyled("TextTransparency") == 0 and s.lab2:GetStyled("TextTransparency") == 0, "nested unmatched")
             s.c:Destroy()
         "#);
         tick(&mut game, 2);
-        client(&mut game, "local s = _G.st assert(s.plain.BackgroundTransparency == 0.125)");
+        client(&mut game, "local s = _G.st assert(s.plain:GetStyled('BackgroundTransparency') == 0.125)");
     }
 
     /// A Play on a phone (or Current device) with a client logger of

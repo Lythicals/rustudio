@@ -770,7 +770,10 @@ fn start_load(id: &str, eager: bool) -> Got {
         return Got::Ready(p);
     }
     if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
-        return decode(id, b, eager);
+        let got = decode(id, b, eager);
+        if !matches!(got, Got::Failed(_)) {
+            return got;
+        }
     }
     if let Some(a) = rustudio_core::assets::asset_ref(id) {
         return poll_fetch(id, a.id, eager);
@@ -783,15 +786,50 @@ fn start_load(id: &str, eager: bool) -> Got {
         if id.starts_with("rbxasset://sounds/") && rustudio_core::studio_vfs::ensure_sounds_loading() {
             return Got::Pending(Load::Vfs(eager));
         }
+        if let Some(pcm) = builtin_sound_pcm(id) {
+            pcm_store(id, pcm.clone());
+            return Got::Ready(pcm);
+        }
         return Got::Failed(format!("{id}: not in loaded web Studio bundle"));
     }
     if let Some(path) = rustudio_core::assets::resolve(id, None) {
-        return match std::fs::read(&path) {
-            Ok(b) => decode(id, Arc::new(b), eager),
-            Err(e) => Got::Failed(format!("{}: {e}", path.display())),
-        };
+        if let Ok(b) = std::fs::read(&path) {
+            let got = decode(id, Arc::new(b), eager);
+            if !matches!(got, Got::Failed(_)) {
+                return got;
+            }
+        }
+    }
+    if let Some(pcm) = builtin_sound_pcm(id) {
+        pcm_store(id, pcm.clone());
+        return Got::Ready(pcm);
     }
     Got::Failed("Invalid Asset identifier or not found".into())
+}
+
+/// Exact Roblox builtin `rbxasset://sounds/*` fallback lengths when Studio's
+/// content sound files are absent on disk (adapted from roblox-engine-emulator).
+fn builtin_sound_pcm(id: &str) -> Option<Arc<Pcm>> {
+    const BUILTINS: &[(&str, u32, usize)] = &[
+        ("rbxasset://sounds/action_footsteps_plastic.mp3", 44100, 109440),
+        ("rbxasset://sounds/uuhhh.mp3", 44100, 14654),
+        ("rbxasset://sounds/action_get_up.mp3", 44100, 25344),
+        ("rbxasset://sounds/action_swim.mp3", 44100, 215424),
+        ("rbxasset://sounds/action_jump.mp3", 44100, 14976),
+        ("rbxasset://sounds/action_jump_land.mp3", 44100, 11520),
+        ("rbxasset://sounds/impact_water.mp3", 44100, 104832),
+        ("rbxasset://sounds/action_falling.ogg", 100, 1000),
+    ];
+    let t = id.trim();
+    BUILTINS
+        .iter()
+        .find(|(uri, _, _)| uri.eq_ignore_ascii_case(t))
+        .map(|&(_, rate, samples)| {
+            Arc::new(Pcm {
+                rate,
+                chans: vec![vec![0.0; samples]],
+            })
+        })
 }
 
 fn poll_fetch(id: &str, asset: u64, eager: bool) -> Got {

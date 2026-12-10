@@ -279,7 +279,7 @@ pub fn event_exists(class: &str, name: &str) -> bool {
         | "PromptGamePassPurchaseFinished"
         | "PromptPurchaseFinished" => class == "MarketplaceService",
         "OnTeleport" => class == "Player",
-        _ => name.starts_with("TagAdded:") || name.starts_with("TagRemoved:"),
+        _ => name.starts_with("TagAdded:") || name.starts_with("TagRemoved:") || name.starts_with("StyledProp:"),
     }
 }
 
@@ -7799,6 +7799,17 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             _ => Value::Number(b.rot as f64),
         }));
     }
+    if key == "Localize" && doc::is_a(class, "GuiBase2d") {
+        let v = world(lua)?
+            .d()
+            .prop(r, "AutoLocalize")
+            .and_then(|v| match v {
+                Variant::Bool(b) => Some(b),
+                _ => None,
+            })
+            .unwrap_or(true);
+        return Ok(Some(Value::Boolean(v)));
+    }
     // UIListLayout / UIGridLayout / UITableLayout.AbsoluteContentSize: the
     // extent of the visible GuiObjects it lays out (its siblings).
     if key == "AbsoluteContentSize" && doc::is_a(class, "UIGridStyleLayout") {
@@ -8448,7 +8459,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         | ("CanvasGroup", "GroupTransparency")
         | ("UIShadow" | "UIBlur", "Transparency") => {
             if let Some(v) = num(value) {
-                let clamped = if v.is_nan() { 0.0 } else { (v as f32).clamp(0.0, 1.0) };
+                let clamped = (v as f32).clamp(0.0, 1.0);
                 store_prop(lua, r, key, Variant::Float32(clamped))?;
                 return Ok(true);
             }
@@ -8456,7 +8467,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         ("TextLabel" | "TextButton" | "TextBox", "LineHeight") => {
             if let Some(v) = num(value) {
-                let clamped = if v.is_nan() { 0.0 } else { (v as f32).clamp(0.0, 3.0) };
+                let clamped = (v as f32).clamp(0.0, 3.0);
                 store_prop(lua, r, key, Variant::Float32(clamped))?;
                 return Ok(true);
             }
@@ -8512,7 +8523,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         ("UIScale", "Scale") => {
             if let Some(v) = num(value) {
-                let clamped = if v.is_nan() { 1e-7_f32 } else { (v as f32).clamp(1e-7_f32, 1000.0_f32) };
+                let clamped = (v as f32).clamp(1e-7_f32, 1000.0_f32);
                 store_prop(lua, r, key, Variant::Float32(clamped))?;
                 return Ok(true);
             }
@@ -8530,8 +8541,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         (_, "AnchorPoint") if doc::is_a(class, "GuiObject") => {
             if let Some(v) = opt_ud::<LVector2>(value) {
-                let x = if v.0.x.is_nan() { 0.0 } else { v.0.x.clamp(0.0, 1.0) };
-                let y = if v.0.y.is_nan() { 0.0 } else { v.0.y.clamp(0.0, 1.0) };
+                let x = v.0.x.clamp(0.0, 1.0);
+                let y = v.0.y.clamp(0.0, 1.0);
                 store_prop(lua, r, key, Variant::Vector2(rbx_dom_weak::types::Vector2::new(x, y)))?;
                 return Ok(true);
             }
@@ -8548,6 +8559,23 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 return Ok(true);
             }
             Ok(false)
+        }
+        (_, "ZIndex") if doc::is_a(class, "GuiObject") => {
+            if let Some(v) = num(value) {
+                let z = if !v.is_finite() { 0 } else { v.trunc() as i32 };
+                store_prop(lua, r, key, Variant::Int32(z))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        (_, "Localize") if doc::is_a(class, "GuiBase2d") => {
+            let b = match value {
+                Value::Boolean(b) => *b,
+                Value::Nil => false,
+                _ => true,
+            };
+            store_prop(lua, r, "AutoLocalize", Variant::Bool(b))?;
+            return Ok(true);
         }
         // Non-finite CFrame sanitization on BasePart.CFrame and JointInstance.C0/C1
         // (matching Roblox Studio cframe_stores / cframe_wire parity).
@@ -10370,15 +10398,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "Activate" | "Deactivate" => {
-            if name == "Activate" {
+            {
                 let w = world(lua)?;
                 let d = w.d();
-                let equipped = d.dom.get_by_ref(this)
-                    .and_then(|i| d.dom.get_by_ref(i.parent()))
-                    .is_some_and(|i| {
-                        rustudio_core::doc::is_a(&i.class, "Model")
-                            && i.children().iter().any(|c| d.class_of(*c).is_some_and(|k| k == "Humanoid"))
-                    });
+                let parent_ref = d.dom.get_by_ref(this).map(|i| i.parent()).unwrap_or(Ref::none());
+                let owned_by_player = parent_ref.is_some()
+                    && d.find_child(d.dom.root_ref(), "Players")
+                        .and_then(|ps| d.dom.get_by_ref(ps))
+                        .is_some_and(|ps| {
+                            ps.children().iter().any(|p| {
+                                matches!(d.prop(*p, "Character"), Some(Variant::Ref(c)) if c == parent_ref)
+                            })
+                        });
                 let requires_handle = !matches!(d.prop(this, "RequiresHandle"), Some(Variant::Bool(false)));
                 let has_handle = d.dom.get_by_ref(this).is_some_and(|i| {
                     i.children().iter().any(|c| {
@@ -10387,7 +10418,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             .is_some_and(|ch| ch.name == "Handle" && rustudio_core::doc::is_a(&ch.class, "BasePart"))
                     })
                 });
-                if !equipped
+                if !owned_by_player
                     || matches!(d.prop(this, "Enabled"), Some(Variant::Bool(false)))
                     || (requires_handle && !has_handle)
                 {

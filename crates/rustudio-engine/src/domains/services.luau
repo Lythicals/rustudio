@@ -122,7 +122,7 @@ local function message_type(v)
 	end
 	if type(v) == "string" then
 		local ok, item = pcall(function() return Enum.MessageType[v] end)
-		if not ok then fail(string.format('Unable to cast string "%s" to MessageType', v)) end
+		if not ok then fail("Unable to cast string to MessageType") end
 		return item
 	end
 	fail("Argument 1 missing or nil")
@@ -177,7 +177,7 @@ local function emit(logger, mtype, message, context)
 end
 
 local function get_logger(parent_path, name)
-	if type(name) ~= "string" then fail("Argument 1 missing or nil") end
+	if type(name) ~= "string" then fail("missing argument #2 to 'GetLogger' (string expected)") end
 	if name == "" then fail("Logger name cannot be empty") end
 	if string.find(name, ".", 1, true) then fail("Logger name cannot contain '.'") end
 	local path = if parent_path then parent_path .. "." .. name else name
@@ -198,9 +198,9 @@ local function log_call(self, kind, a, b, c)
 		return
 	end
 	local mtype = Enum.MessageType[({ Info = "MessageInfo", Warn = "MessageWarning", Output = "MessageOutput", Error = "MessageError" })[kind]]
-	local text, ctx = emit(logger, mtype, message_arg(a, 1), b)
-	if kind == "Error" then
-		-- Studio raises a table: {message, stack, template, context}, printed as its message.
+	local text, ctx = emit(logger, mtype, message_arg(a, if logger then 2 else 1), b)
+	if kind == "Error" and not logger then
+		-- Studio LogService:Error raises a table; Logger:Error logs without throwing.
 		local err = { message = text, stack = stack_text(3), template = a, context = ctx }
 		error(setmetatable(err, { __tostring = function(e) return e.message end }), 0)
 	end
@@ -337,6 +337,9 @@ function M.GetStyled(self, prop, selector)
 end
 function M.GetStyledPropertyChangedSignal(self, prop)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
+	if __rs_get_styled_signal then
+		return __rs_get_styled_signal(self, prop)
+	end
 	if rs.member(self.ClassName, prop) ~= "Property" then
 		fail(prop .. " is not a valid property name.")
 	end

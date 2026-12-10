@@ -72,6 +72,8 @@ pub enum Xfer {
     /// Studio `ValueTable` (`0x1f`): string-keyed dictionary when `#t == 0`.
     Dict(Box<[(Box<[u8]>, Xfer)]>),
     Inst(Ref),
+    /// `InstanceHandle` (`Ref::none()` represents an empty handle).
+    InstanceHandle(Ref),
     V3(Vec3),
     V2(Vec2),
     V3i([i16; 3]),
@@ -163,7 +165,8 @@ impl ActiveTables {
     }
 }
 
-/// Converts a `ValueTable` key to bytes matching Roblox Studio's table key rules.
+/// Converts a `ValueTable` key to bytes matching Roblox Studio's table key rules
+/// (including calling `__tostring` on tables/userdata with exact engine tags).
 fn key_to_bytes(k: &Value) -> mlua::Result<Box<[u8]>> {
     match k {
         Value::String(s) => Ok(Box::from(&*s.as_bytes())),
@@ -173,19 +176,114 @@ fn key_to_bytes(k: &Value) -> mlua::Result<Box<[u8]>> {
             let iv = if n.is_nan() { 0i64 } else { *n as i64 };
             Ok(format_i64_bytes(iv))
         }
-        Value::Vector(_) => Ok(b"<Vector3> 0".as_slice().into()),
-        Value::Table(t) => Ok(format!("<Table> {:X}", t.to_pointer() as usize).into_bytes().into_boxed_slice()),
-        Value::Function(f) => Ok(format!("<Function> {:X}", f.to_pointer() as usize).into_bytes().into_boxed_slice()),
-        Value::Buffer(_) => Ok(format!("<Buffer> {:X}", k.to_pointer() as usize).into_bytes().into_boxed_slice()),
+        Value::Vector(_) => {
+            let s = v3_opt(k)
+                .map(|v| format!("{}, {}, {}", v.0.x, v.0.y, v.0.z))
+                .unwrap_or_else(|| "0, 0, 0".to_string());
+            Ok(format!("<Vector3> ({s})").into_bytes().into_boxed_slice())
+        }
+        Value::Table(t) => {
+            if let Some(mt) = t.metatable() {
+                let ts: Value = mt.raw_get("__tostring")?;
+                if !matches!(ts, Value::Nil) {
+                    let s = call_key_tostring(&ts, k.clone())?;
+                    return Ok(format!("<Table> ({s})").into_bytes().into_boxed_slice());
+                }
+            }
+            Ok(format!("<Table> {:X}", t.to_pointer() as usize)
+                .into_bytes()
+                .into_boxed_slice())
+        }
+        Value::Function(f) => Ok(format!("<Function> {:X}", f.to_pointer() as usize)
+            .into_bytes()
+            .into_boxed_slice()),
+        Value::Buffer(_) => Ok(format!("<Buffer> {:X}", k.to_pointer() as usize)
+            .into_bytes()
+            .into_boxed_slice()),
         Value::UserData(u) => {
-            let ty = userdata_type_name(k, u);
-            Ok(format!("<{ty}> {:X}", u.to_pointer() as usize).into_bytes().into_boxed_slice())
+            let tag = userdata_wire_key_tag(k, u);
+            if let Ok(mt) = u.metatable() {
+                if let Ok(ts) = mt.get::<Value>("__tostring") {
+                    if !matches!(ts, Value::Nil) {
+                        let s = call_key_tostring(&ts, k.clone())?;
+                        return Ok(format!("<{tag}> ({s})").into_bytes().into_boxed_slice());
+                    }
+                }
+            }
+            Ok(format!("<{tag}> {:X}", u.to_pointer() as usize)
+                .into_bytes()
+                .into_boxed_slice())
         }
         // Boolean, thread, and lightuserdata keys are rejected.
         Value::Boolean(_) | Value::Thread(_) | Value::LightUserData(_) | Value::Nil | Value::Error(_) => {
             Err(rt_err("Invalid table key type used"))
         }
         _ => Err(rt_err("Invalid table key type used")),
+    }
+}
+
+fn call_key_tostring(ts: &Value, arg: Value) -> mlua::Result<String> {
+    let res: mlua::Result<Value> = match ts {
+        Value::Function(f) => f.call(arg),
+        _ => return Err(rt_err("attempt to call a non-function value")),
+    };
+    match res {
+        Ok(Value::String(s)) => Ok(String::from_utf8_lossy(&s.as_bytes()).into_owned()),
+        Ok(Value::Integer(i)) => Ok(i.to_string()),
+        Ok(Value::Number(n)) => Ok(format!("{n}")),
+        Ok(_) => Err(rt_err("'__tostring' must return a string")),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("yield") {
+                Err(rt_err("thread is not yieldable"))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn userdata_wire_key_tag(v: &Value, u: &AnyUserData) -> &'static str {
+    let Some(tid) = u.type_id() else {
+        if cframe_value(v).is_some() {
+            return "CoordinateFrame";
+        }
+        return "null";
+    };
+    if tid == TypeId::of::<LInst>() {
+        "Object"
+    } else if tid == TypeId::of::<crate::runtime::instance_handle::LInstanceHandle>() {
+        "InstanceRef"
+    } else if tid == TypeId::of::<LCFrame>() {
+        "CoordinateFrame"
+    } else if tid == TypeId::of::<LBrickColor>() {
+        "int"
+    } else if tid == TypeId::of::<LRect>() {
+        "Rect2D"
+    } else if tid == TypeId::of::<LAxes>() {
+        "Axes"
+    } else if tid == TypeId::of::<LFaces>() {
+        "Faces"
+    } else if tid == TypeId::of::<LVector3>() {
+        "Vector3"
+    } else if tid == TypeId::of::<LVector2>() {
+        "Vector2"
+    } else if tid == TypeId::of::<LColor3>() {
+        "Color3"
+    } else if tid == TypeId::of::<LUDim>() {
+        "UDim"
+    } else if tid == TypeId::of::<LUDim2>() {
+        "UDim2"
+    } else if tid == TypeId::of::<LContent>() {
+        "Content"
+    } else if tid == TypeId::of::<LEnumItem>() {
+        "token"
+    } else {
+        match crate::cmeta::type_name(v).as_str() {
+            "RBXScriptSignal" => "EventInstance",
+            "RBXScriptConnection" => "Connection",
+            _ => "null",
+        }
     }
 }
 
@@ -257,6 +355,12 @@ fn export_userdata(v: &Value, u: &AnyUserData) -> Xfer {
     // Ordered by hot-path frequency in real Roblox games.
     if tid == TypeId::of::<LInst>() {
         return u.borrow::<LInst>().map(|r| Xfer::Inst(r.0)).unwrap_or(Xfer::Nil);
+    }
+    if tid == TypeId::of::<crate::runtime::instance_handle::LInstanceHandle>() {
+        return u
+            .borrow::<crate::runtime::instance_handle::LInstanceHandle>()
+            .map(|h| Xfer::InstanceHandle(h.0.unwrap_or_else(Ref::none)))
+            .unwrap_or(Xfer::Nil);
     }
     if tid == TypeId::of::<LCFrame>() {
         return u.borrow::<LCFrame>().map(|c| Xfer::CF(Box::new(c.0))).unwrap_or(Xfer::Nil);
@@ -549,6 +653,10 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
         }
         Xfer::Random(r) => ud(lua.create_userdata(*r)?),
         Xfer::TweenInfo(t) => ud(lua.create_userdata(t.as_ref().clone())?),
+        Xfer::InstanceHandle(r) => {
+            let mapped = if r.is_some() { map(*r) } else { None };
+            crate::runtime::instance_handle::make_handle(lua, mapped)?
+        }
     })
 }
 
@@ -613,6 +721,7 @@ fn wire_xfer_bytes_inner(x: &Xfer, compress_buffers: bool) -> usize {
         Xfer::Str(s) => 1 + varint_bytes(s.len()) + s.len(),
         // `0x38`: 1B tag + varint comp_len (1B when 0) + varint decomp_len + raw bytes
         Xfer::Buffer(b) => buffer_wire_bytes(b, compress_buffers),
+        Xfer::InstanceHandle(_) => 5,
         Xfer::Array(items) => {
             1 + varint_bytes(items.len())
                 + items

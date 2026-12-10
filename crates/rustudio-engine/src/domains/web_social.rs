@@ -171,7 +171,8 @@ pub const EVENTS: &[(&str, &str)] = &[
 // references. Shared child tables become separate containers; cycles reject.
 fn copy(lua: &Lua, value: Value, seen: &mut Vec<(Table, Table)>) -> mlua::Result<Value> {
     match value {
-        Value::Thread(_) | Value::Function(_) => Ok(Value::Nil),
+        Value::Thread(_) => Ok(Value::Nil),
+        Value::Function(f) => Ok(Value::Function(f)),
         Value::Table(source) => {
             if seen.iter().any(|(t, _)| t == &source) {
                 return Err(rt_err("tables cannot be cyclic"));
