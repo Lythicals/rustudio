@@ -1727,6 +1727,9 @@ impl Editor {
     /// paths changed (so an untouched project saves nothing).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_project(&mut self) {
+        if self.refuse_during_play("save") {
+            return;
+        }
         let Some(mut st) = self.project.take() else { return };
         if self.game.play.is_none() {
             st.write_back(&mut self.game.doc);
@@ -2013,18 +2016,40 @@ impl Editor {
     /// File > New / Ctrl+N: Studio's Baseplate template as Studio opens it
     /// (start_page/templates.rs), its editor camera at the template's saved
     /// Camera.
+    /// While Play or Run is going the shown document is the running game's
+    /// copy, not the place: saving would write the game's state (anything a
+    /// script made) over the place file, and New / Open would replace it.
+    /// Studio disables these during a playtest; refuse them here so every
+    /// route (menus, shortcuts, MCP, plugins) is covered.
+    fn refuse_during_play(&mut self, what: &str) -> bool {
+        if self.game.is_playing() {
+            self.warn(format!("Stop the playtest before you {what}."));
+            return true;
+        }
+        false
+    }
+
     pub fn new_place(&mut self) {
+        if self.refuse_during_play("create a new place") {
+            return;
+        }
         self.set_document(crate::start_page::templates::baseplate());
         self.info("New place created");
     }
 
     pub fn open_dialog(&mut self) {
+        if self.refuse_during_play("open a place") {
+            return;
+        }
         use crate::file_dialog::{Kind, Purpose};
         let d = rfd::AsyncFileDialog::new().add_filter("Roblox place or model", &["rbxl", "rbxlx", "rbxm", "rbxmx"]);
         self.dialogs.start(Purpose::OpenPlace, d, Kind::PickFile);
     }
 
     pub fn save(&mut self) {
+        if self.refuse_during_play("save") {
+            return;
+        }
         if self.project.is_some() {
             return self.save_project();
         }
@@ -2089,6 +2114,9 @@ impl Editor {
     }
 
     pub fn save_as(&mut self) {
+        if self.refuse_during_play("save") {
+            return;
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let filename = match self.game.doc.kind {
@@ -2149,6 +2177,9 @@ impl Editor {
     }
 
     pub fn save_to(&mut self, p: PathBuf) {
+        if self.refuse_during_play("save") {
+            return;
+        }
         self.game.sync_camera_to_doc();
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let prev_path = self.game.doc.path.clone();
@@ -3270,7 +3301,7 @@ impl Editor {
             }
         });
         match fired_global {
-            Some("stop") => self.stop_play(),
+            Some("stop") => self.request_stop(),
             Some("test") => self.start_run(crate::studio_ui::RunType::Test),
             Some("server_clients") => self.start_run(crate::studio_ui::RunType::ServerClients),
             Some("run") => self.start_run(crate::studio_ui::RunType::Run),
@@ -3625,6 +3656,16 @@ impl Editor {
     }
 
     fn perform(&mut self, action: PendingAction) {
+        if matches!(
+            action,
+            PendingAction::New
+                | PendingAction::Open(_)
+                | PendingAction::OpenFolder
+                | PendingAction::OpenCloud(_, _, _)
+        ) && self.refuse_during_play("open or create another place")
+        {
+            return;
+        }
         match action {
             PendingAction::New => self.new_place(),
             PendingAction::Open(None) => self.open_dialog(),
