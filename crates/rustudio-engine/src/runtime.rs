@@ -3424,15 +3424,27 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
     let class_u = instance.class;
     let route = routes::route(class_u, key, atom);
     let info = route.set?;
+    let ext_bypass = key == "CFrame"
+        && doc::is_a(class_u.as_str(), "BasePart")
+        && matches!(
+            val,
+            FastVal::CFrame(x)
+                if x.pos.is_finite()
+                    && x.rot.x_axis.is_finite()
+                    && x.rot.y_axis.is_finite()
+                    && x.rot.z_axis.is_finite()
+        );
     if route.restricted
         || route.ni_domains != 0
-        || route.ni_ext
+        || (route.ni_ext && !ext_bypass)
         || route.special != routes::Special::None
         || route.set_attachment
         || route.prop.is_some_and(|p| p.hidden)
         || info.read_only
         // (sets all four corner radii too: newindex_routed)
         || class_u == "UICorner"
+        || class_u == "Debris"
+        || class_u == "Player"
     {
         return None;
     }
@@ -3592,15 +3604,27 @@ pub(crate) fn typed_write_direct(
     }
     let route = routes::route(class_u, key, atom);
     let Some(info) = route.set else { return false };
+    let ext_bypass = key == "CFrame"
+        && doc::is_a(class_u.as_str(), "BasePart")
+        && matches!(
+            val,
+            FastVal::CFrame(x)
+                if x.pos.is_finite()
+                    && x.rot.x_axis.is_finite()
+                    && x.rot.y_axis.is_finite()
+                    && x.rot.z_axis.is_finite()
+        );
     if route.restricted
         || route.ni_domains != 0
-        || route.ni_ext
+        || (route.ni_ext && !ext_bypass)
         || route.special != routes::Special::None
         || route.set_attachment
         || route.prop.is_some_and(|p| p.hidden)
         || info.read_only
         || class_u == "UICorner"
         || class_u == "ScreenGui"
+        || class_u == "Debris"
+        || class_u == "Player"
     {
         return false;
     }
@@ -4399,6 +4423,12 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
                 return Err(rt_err("The new parent no longer exists"));
             };
             let p_class = p_inst.class.as_str();
+            if is_service && new_parent != root && !security::internal(lua) {
+                let p_name = p_inst.name.clone();
+                return Err(rt_err(format!(
+                    "Invalid parent for Service. {class_str} cannot be parented to {p_name} ."
+                )));
+            }
             if p_class == "TextChannelWindow"
                 && !matches!(
                     class_str,
@@ -5332,9 +5362,31 @@ fn store_prop_in_world(
         // A part's Size changes its mass: Studio fires Changed for Size,
         // then AssemblyMass, then Mass (checks/plugins/services/captures/
         // misc2.txt `part.size.changed`).
-        let class = if matches!(name, "Size" | "CFrame" | "Value" | "TeamColor" | "Neutral") { w.d().class_of(r) } else { None };
-        let mass_changed = name == "Size" && class.is_some_and(|c| doc::is_a(&c, "BasePart"));
-        let part_cf_changed = name == "CFrame" && class.is_some_and(|c| doc::is_a(&c, "BasePart"));
+        let class = if matches!(
+            name,
+            "Size"
+                | "CFrame"
+                | "Color"
+                | "Material"
+                | "CustomPhysicalProperties"
+                | "Massless"
+                | "Anchored"
+                | "Value"
+                | "TeamColor"
+                | "Neutral"
+        ) {
+            w.d().class_of(r)
+        } else {
+            None
+        };
+        let is_part = class.is_some_and(|c| doc::is_a(&c, "BasePart"));
+        let mass_changed = name == "Size" && is_part;
+        let part_cf_changed = name == "CFrame" && is_part;
+        let part_color_changed = name == "Color" && is_part;
+        let part_mat_changed = name == "Material" && is_part;
+        let part_phys_changed = name == "CustomPhysicalProperties" && is_part;
+        let part_massless_changed = name == "Massless" && is_part;
+        let part_anchored_changed = name == "Anchored" && is_part;
         // between teams once Changed for it is queued (as in Roblox).
         let team_link = matches!(name, "TeamColor" | "Neutral") && class.is_some_and(|c| c == "Player" || c == "Team");
         // Nobody listening to this instance or to game.ItemChanged
@@ -5362,10 +5414,18 @@ fn store_prop_in_world(
             Value::String(lua.create_string(name)?)
         };
         let mut w = world(lua)?;
+        if part_color_changed {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string("BrickColor")?)]);
+            w.fire(r, "Changed:BrickColor", vec![]);
+        }
+        if part_phys_changed {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string("CurrentPhysicalProperties")?)]);
+            w.fire(r, "Changed:CurrentPhysicalProperties", vec![]);
+        }
         w.fire(r, "Changed", vec![pname]);
         w.fire(r, &format!("Changed:{name}"), vec![]);
         if part_cf_changed {
-            for k in ["Position", "Orientation", "Rotation"] {
+            for k in ["Position", "AssemblyCenterOfMass", "Orientation", "Rotation"] {
                 w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
                 w.fire(r, &format!("Changed:{k}"), vec![]);
             }
@@ -5375,6 +5435,20 @@ fn store_prop_in_world(
                 w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
                 w.fire(r, &format!("Changed:{k}"), vec![]);
             }
+        }
+        if part_mat_changed {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string("CurrentPhysicalProperties")?)]);
+            w.fire(r, "Changed:CurrentPhysicalProperties", vec![]);
+        }
+        if part_phys_changed || part_anchored_changed {
+            for k in ["AssemblyMass", "AssemblyCenterOfMass"] {
+                w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
+                w.fire(r, &format!("Changed:{k}"), vec![]);
+            }
+        }
+        if part_massless_changed {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string("AssemblyMass")?)]);
+            w.fire(r, "Changed:AssemblyMass", vec![]);
         }
         drop(w);
         if let (true, Some(c)) = (team_link, class) {
@@ -6135,6 +6209,30 @@ fn newindex_routed(
         return Err(not_member(lua, r, class, key));
     };
     let canon = info.canon.as_str();
+    if class == "Debris" && key == "MaxItems" && security::current(lua) == security::GAME && !security::internal(lua) {
+        return Err(rt_err(
+            "The current thread cannot access 'DebrisService MaxItems is restricted' (lacking capability LocalUser)",
+        ));
+    }
+    if class == "Player" && matches!(key, "UserId" | "userId") && security::current(lua) == security::GAME && !security::internal(lua) {
+        let cur = match world(lua)?.d().prop(r, "UserId") {
+            Some(Variant::Int64(n)) => n,
+            Some(Variant::Int32(n)) => n as i64,
+            _ => 0,
+        };
+        let same = match &value {
+            Value::Integer(n) => *n == cur,
+            Value::Number(n) => n.is_finite() && (*n as i64) == cur && (*n as i64 as f64) == *n,
+            Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).is_some_and(|n| (n as i64) == cur && (n as i64 as f64) == n),
+            _ => false,
+        };
+        if same {
+            return Ok(());
+        }
+        return Err(rt_err(
+            "The current thread cannot set 'Player's ID' (lacking capability WritePlayer)",
+        ));
+    }
     let Some((ty, enum_name)) = info.ty else {
         if info.read_only {
             return Err(rt_err(format!(
@@ -6181,6 +6279,44 @@ fn newindex_routed(
         None
     };
     let mut v = lua_to_variant_for(class, key, &value, ty, enum_name, existing.as_ref())?;
+    if class == "Player" && security::current(lua) == security::GAME && !security::internal(lua) {
+        if canon == "DisplayName" {
+            let cur = match world(lua)?.d().prop(r, "DisplayName") {
+                Some(Variant::String(s)) => s,
+                _ => world(lua)?.d().dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default(),
+            };
+            if matches!(&v, Variant::String(s) if *s == cur) {
+                return Ok(());
+            }
+            return Err(rt_err(
+                "The current thread cannot set 'Player's display name' (lacking capability WritePlayer)",
+            ));
+        }
+        if matches!(
+            canon,
+            "DevCameraOcclusionMode"
+                | "DevComputerCameraMode"
+                | "DevComputerMovementMode"
+                | "DevTouchCameraMode"
+                | "DevTouchMovementMode"
+                | "DevEnableMouseLock"
+        ) {
+            let is_client = world(lua)?.side == Side::Client;
+            if is_client {
+                let label = if canon == "DevEnableMouseLock" {
+                    "DevEnableMouseLockOption"
+                } else {
+                    canon
+                };
+                if let Ok(mut w) = world(lua) {
+                    w.output.push((Level::Error, format!("Insufficent permissions to set {label}")));
+                }
+                return Err(rt_err(format!(
+                    "The current thread cannot set '{label}' (lacking capability RobloxScript)"
+                )));
+            }
+        }
+    }
     if info.read_only {
         let core_ok = security::current(lua) >= security::CORE && {
             let db = doc::db();
@@ -9778,10 +9914,8 @@ impl Runtime {
                 };
                 let parent = args.get(1).cloned().unwrap_or(Value::Nil);
                 let class = raw_class.split('\0').next().unwrap_or(&raw_class).to_string();
-                if class == "RealtimeMedia" {
-                    return Err(rt_err(
-                        "The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",
-                    ));
+                if class == "NetworkClient" {
+                    return Err(rt_err("Unable to create an Instance of type \"NetworkClient\""));
                 }
                 security::check_create(lua, &class)?;
                 if !doc::is_script_creatable(&class) {
@@ -9876,7 +10010,7 @@ impl Runtime {
                     if !p.is_null() {
                         if let Ok(raw_cls) = std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)) {
                             let class = raw_cls.split('\0').next().unwrap_or(raw_cls);
-                            if !matches!(class, "RealtimeMedia" | "Player" | "NetworkClient")
+                            if !security::has_create_restriction(class)
                                 && doc::is_script_creatable(class)
                             {
                                 let lua = Lua::get_or_init_from_ptr(l);
@@ -10099,6 +10233,12 @@ impl Runtime {
                     }
                     return 1;
                 }
+                if n == 0 || !matches!(ffi::lua_type(l, 1), ffi::LUA_TFUNCTION | ffi::LUA_TTHREAD) {
+                    ffi::luaL_where(l, 1);
+                    ffi::lua_pushstring(l, c"invalid argument #1 to 'spawn' (function or thread expected)".as_ptr());
+                    ffi::lua_concat(l, 2);
+                    ffi::lua_error(l);
+                }
                 ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
                 ffi::lua_insert(l, 1);
                 ffi::lua_call(l, n, ffi::LUA_MULTRET);
@@ -10148,6 +10288,12 @@ impl Runtime {
                         return 1;
                     }
                     ffi::lua_pop(l, 1);
+                }
+                if n == 0 || !matches!(ffi::lua_type(l, 1), ffi::LUA_TFUNCTION | ffi::LUA_TTHREAD) {
+                    ffi::luaL_where(l, 1);
+                    ffi::lua_pushstring(l, c"invalid argument #1 to 'defer' (function or thread expected)".as_ptr());
+                    ffi::lua_concat(l, 2);
+                    ffi::lua_error(l);
                 }
                 ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
                 ffi::lua_insert(l, 1);
@@ -10213,6 +10359,21 @@ impl Runtime {
                         }
                         ffi::lua_pop(l, 1);
                     }
+                }
+                if n >= 1 && !matches!(ffi::lua_type(l, 1), ffi::LUA_TNIL | ffi::LUA_TNUMBER) {
+                    let got = crate::dtmeta::type_name_at_public(l, 1);
+                    let msg = format!("invalid argument #1 to 'delay' (number expected, got {got})");
+                    ffi::luaL_where(l, 1);
+                    ffi::lua_pushlstring(l, msg.as_ptr() as *const std::ffi::c_char, msg.len());
+                    drop(msg);
+                    ffi::lua_concat(l, 2);
+                    ffi::lua_error(l);
+                }
+                if n < 2 || !matches!(ffi::lua_type(l, 2), ffi::LUA_TFUNCTION | ffi::LUA_TTHREAD) {
+                    ffi::luaL_where(l, 1);
+                    ffi::lua_pushstring(l, c"invalid argument #2 to 'delay' (function or thread expected)".as_ptr());
+                    ffi::lua_concat(l, 2);
+                    ffi::lua_error(l);
                 }
                 ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
                 ffi::lua_insert(l, 1);
@@ -10320,17 +10481,52 @@ impl Runtime {
         };
         task.set("cancel", task_cancel_fn)?;
         g.set("task", task)?;
-        let legacy_spawn = lua.create_function(|lua, f: Function| {
-            let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+        let legacy_trampoline: Function = lua
+            .load("return function(target) return function(el, now) return target(el, now) end end")
+            .set_name("=rustudio.legacy_spawn")
+            .eval()?;
+        let make_legacy_thread = move |lua: &Lua, v: Value, tramp: &Function| -> mlua::Result<Thread> {
+            let f = match v {
+                Value::Function(func) => func,
+                other => tramp.call::<Function>(other)?,
+            };
+            domains::assets_cloud::scene::create_thread(lua, f)
+        };
+        let tramp1 = legacy_trampoline.clone();
+        let legacy_spawn = lua.create_function(move |lua, args: Variadic<Value>| {
+            let Some(f) = args.into_iter().next() else {
+                return Err(rt_err("Spawn function requires 1 argument"));
+            };
+            let th = make_legacy_thread(lua, f, &tramp1)?;
             let now = world(lua)?.time;
-            sched(lua)?.schedule(now, 0.0, th, Some(Vec::new()), true);
+            sched(lua)?.schedule(now, 0.0, th, None, true);
             Ok(())
         })?;
         g.set("spawn", crate::cmeta::wrap_named(lua, "spawn", legacy_spawn)?)?;
-        let legacy_delay = lua.create_function(|lua, (t, f): (f64, Function)| {
-            let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+        let tramp2 = legacy_trampoline;
+        let legacy_delay = lua.create_function(move |lua, args: Variadic<Value>| {
+            let mut it = args.into_iter();
+            let Some(t_val) = it.next() else {
+                return Err(rt_err("delay function requires 2 arguments"));
+            };
+            let Some(f) = it.next() else {
+                return Err(rt_err("delay function requires 2 arguments"));
+            };
+            let t = match &t_val {
+                Value::Number(n) if n.is_finite() => n.max(0.0),
+                Value::Integer(n) => (*n as f64).max(0.0),
+                Value::String(s) => s
+                    .to_str()
+                    .ok()
+                    .and_then(|t| t.trim().parse::<f64>().ok())
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.max(0.0))
+                    .unwrap_or(0.0),
+                _ => 0.0,
+            };
+            let th = make_legacy_thread(lua, f, &tramp2)?;
             let now = world(lua)?.time;
-            sched(lua)?.schedule(now, t, th, Some(Vec::new()), true);
+            sched(lua)?.schedule(now, t, th, None, true);
             Ok(())
         })?;
         g.set("delay", crate::cmeta::wrap_named(lua, "delay", legacy_delay)?)?;
@@ -12344,7 +12540,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     } else {
                         wall_now.saturating_duration_since(t.wall).as_secs_f64()
                     };
-                    vec![Value::Number((now - t.started).max(real))]
+                    let el = (now - t.started).max(real);
+                    if t.legacy {
+                        vec![Value::Number(el), Value::Number(now)]
+                    } else {
+                        vec![Value::Number(el)]
+                    }
                 });
                 match t.thread {
                     SchedThread::Handle(th) => resume_thread_timed(lua, &th, args),
@@ -12384,7 +12585,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     } else {
                         wall_now.saturating_duration_since(t.wall).as_secs_f64()
                     };
-                    vec![Value::Number((now - t.started).max(real))]
+                    let el = (now - t.started).max(real);
+                    if t.legacy {
+                        vec![Value::Number(el), Value::Number(now)]
+                    } else {
+                        vec![Value::Number(el)]
+                    }
                 });
                 match t.thread {
                     SchedThread::Handle(th) => {
@@ -16563,7 +16769,7 @@ mod legacy_tests {
             .collect();
         assert!(
             cout.iter().any(|t| {
-                t == "client NetworkClient true true false The current thread cannot create 'NetworkClient' (lacking capability Plugin)"
+                t == "client NetworkClient true true false Unable to create an Instance of type \"NetworkClient\""
             }),
             "client output: {cout:?}"
         );

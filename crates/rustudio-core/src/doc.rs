@@ -1179,7 +1179,16 @@ pub fn is_creatable(class: &str) -> bool {
 /// What `Instance.new` accepts: Studio creates deprecated classes too
 /// (FunctionalTest, Hint, Message); only the Insert Object list hides them.
 pub fn is_script_creatable(class: &str) -> bool {
-    if matches!(class, "AudioStreamReader" | "AudioStreamWriter") {
+    if matches!(
+        class,
+        "AudioStreamReader"
+            | "AudioStreamWriter"
+            | "HeightmapImporterService"
+            | "MemoryStoreService"
+            | "ProximityPromptService"
+            | "TestService"
+            | "VirtualInputManager"
+    ) {
         return true;
     }
     match db().classes.get(class) {

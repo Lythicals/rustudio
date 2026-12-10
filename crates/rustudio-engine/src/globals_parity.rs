@@ -284,13 +284,144 @@ unsafe extern "C-unwind" fn collectgarbage(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
-/// loadstring in game scripts (ServerScriptService.LoadStringEnabled isn't a
-/// property in this Studio build; both sides refuse, without a position).
+/// Roblox `loadstring(code, chunkname?)`: unavailable on clients and on servers
+/// unless `ServerScriptService.LoadStringEnabled` is true. Compiles text-mode
+/// Luau with C-string NUL termination and the caller's environment.
 unsafe extern "C-unwind" fn loadstring(l: *mut ffi::lua_State) -> c_int {
     unsafe {
-        ffi::lua_settop(l, 0);
-        ffi::lua_pushstring(l, c"loadstring() is not available".as_ptr());
-        ffi::lua_error(l)
+        let lua = Lua::get_or_init_from_ptr(l);
+        let enabled = lua
+            .with_app_data_ref::<crate::runtime::World, _>(|w| {
+                if w.side != crate::runtime::Side::Server {
+                    return false;
+                }
+                let Some(d) = w.doc.as_ref() else { return false };
+                let Some(sss) = d.find_child(d.dom.root_ref(), "ServerScriptService") else {
+                    return false;
+                };
+                matches!(
+                    d.prop(sss, "LoadStringEnabled"),
+                    Some(rbx_dom_weak::types::Variant::Bool(true))
+                )
+            })
+            .unwrap_or(false);
+        if !enabled {
+            ffi::lua_settop(l, 0);
+            ffi::lua_pushstring(l, c"loadstring() is not available".as_ptr());
+            ffi::lua_error(l);
+        }
+        let n = ffi::lua_gettop(l);
+        if n < 1 {
+            ffi::luaL_where(l, 1);
+            ffi::lua_pushstring(l, c"missing argument #1 to 'loadstring' (string expected)".as_ptr());
+            ffi::lua_concat(l, 2);
+            ffi::lua_error(l);
+        }
+        let ty1 = ffi::lua_type(l, 1);
+        if ty1 != ffi::LUA_TSTRING && ty1 != ffi::LUA_TNUMBER {
+            let got = crate::dtmeta::type_name_at_public(l, 1);
+            let msg = format!("invalid argument #1 to 'loadstring' (string expected, got {got})");
+            ffi::luaL_where(l, 1);
+            ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
+            drop(msg);
+            ffi::lua_concat(l, 2);
+            ffi::lua_error(l);
+        }
+        let mut src_len = 0usize;
+        let src_ptr = ffi::lua_tolstring(l, 1, &mut src_len);
+        let src_full = if src_ptr.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(src_ptr as *const u8, src_len)
+        };
+        // Roblox's loadstring uses luaL_checkstring (C-string truncated at first NUL).
+        let src_bytes = match src_full.iter().position(|&b| b == 0) {
+            Some(i) => &src_full[..i],
+            None => src_full,
+        };
+        let chunk_bytes: Vec<u8> = if n >= 2 && ffi::lua_type(l, 2) != ffi::LUA_TNIL {
+            let ty2 = ffi::lua_type(l, 2);
+            if ty2 != ffi::LUA_TSTRING && ty2 != ffi::LUA_TNUMBER {
+                let got = crate::dtmeta::type_name_at_public(l, 2);
+                let msg = format!("invalid argument #2 to 'loadstring' (string expected, got {got})");
+                ffi::luaL_where(l, 1);
+                ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
+                drop(msg);
+                ffi::lua_concat(l, 2);
+                ffi::lua_error(l);
+            }
+            let mut clen = 0usize;
+            let cptr = ffi::lua_tolstring(l, 2, &mut clen);
+            let cfull = if cptr.is_null() {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(cptr as *const u8, clen)
+            };
+            match cfull.iter().position(|&b| b == 0) {
+                Some(i) => cfull[..i].to_vec(),
+                None => cfull.to_vec(),
+            }
+        } else {
+            src_bytes.to_vec()
+        };
+        let chunk_name = String::from_utf8_lossy(&chunk_bytes).into_owned();
+        // Capture the caller's environment before compiling.
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        let mut level = 1;
+        let mut has_env = false;
+        while ffi::lua_getinfo(l, level, c"sf".as_ptr(), &mut ar) != 0 {
+            let lua_fn = !ar.what.is_null()
+                && CStr::from_ptr(ar.what).to_bytes() != b"C"
+                && !ar.source.is_null()
+                && !CStr::from_ptr(ar.source).to_bytes().starts_with(b"=rustudio.");
+            if lua_fn {
+                ffi::lua_getfenv(l, -1);
+                if ffi::lua_istable(l, -1) != 0 {
+                    ffi::lua_remove(l, -2);
+                    has_env = true;
+                    break;
+                }
+                ffi::lua_pop(l, 1);
+            }
+            ffi::lua_pop(l, 1);
+            level += 1;
+        }
+        if !has_env {
+            ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
+        }
+        let env_idx = ffi::lua_gettop(l);
+        let res = lua
+            .load(src_bytes)
+            .set_mode(mlua::chunk::ChunkMode::Text)
+            .set_name(chunk_name)
+            .into_function();
+        match res {
+            Ok(func) => {
+                lua.exec_raw_lua(|raw| {
+                    let cur = raw.state();
+                    let _ = raw.push(&func);
+                    if cur != l {
+                        ffi::lua_xmove(cur, l, 1);
+                    }
+                });
+                ffi::lua_pushvalue(l, env_idx);
+                ffi::lua_setfenv(l, -2);
+                ffi::lua_remove(l, env_idx);
+                1
+            }
+            Err(e) => {
+                ffi::lua_remove(l, env_idx);
+                let raw_msg = match &e {
+                    mlua::Error::SyntaxError { message, .. } => {
+                        message.strip_prefix("syntax error: ").unwrap_or(message).to_string()
+                    }
+                    other => other.to_string(),
+                };
+                ffi::lua_pushnil(l);
+                ffi::lua_pushlstring(l, raw_msg.as_ptr() as *const c_char, raw_msg.len());
+                2
+            }
+        }
     }
 }
 
@@ -553,7 +684,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     let public: Table = reg(lua, "rustudio_shared")?;
     // Aliases (ypcall = pcall, Spawn = spawn…) must not name the original.
-    for n in ["spawn", "delay", "elapsedTime", "pcall"] {
+    for n in ["spawn", "delay", "elapsedTime", "pcall", "typeof"] {
         if let Ok(f) = g.raw_get::<Function>(n) {
             name_function(lua, &f, n);
         }
@@ -599,7 +730,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
     let tick = lua.create_function(|_, ()| Ok(rustudio_core::sim_clock::epoch_secs() + local_offset()))?;
     name_function(lua, &tick, "tick");
     public.raw_set("tick", tick)?;
-    for (alias, of) in [("Spawn", "spawn"), ("Delay", "delay")] {
+    for (alias, of) in [("Spawn", "spawn"), ("Delay", "delay"), ("Wait", "wait"), ("Stats", "stats")] {
         if let Ok(f) = g.raw_get::<Function>(of) {
             public.raw_set(alias, forwarder(lua, alias, f)?)?;
         }
@@ -671,6 +802,27 @@ pub fn harness_env(lua: &Lua) -> mlua::Result<Table> {
     let env = lua.create_table()?;
     env.raw_set("_G", reg::<Table>(lua, "rs_script_G")?)?;
     env.raw_set("shared", lua.globals().raw_get::<Value>("shared")?)?;
+    if let Ok(public) = reg::<Table>(lua, "rustudio_shared") {
+        for name in [
+            "loadstring",
+            "collectgarbage",
+            "version",
+            "Version",
+            "ElapsedTime",
+            "elapsedTime",
+            "tick",
+            "Spawn",
+            "Delay",
+            "Wait",
+            "Stats",
+        ] {
+            if let Ok(v) = public.raw_get::<Value>(name) {
+                if !v.is_nil() {
+                    env.raw_set(name, v)?;
+                }
+            }
+        }
+    }
     let mt = lua.create_table()?;
     mt.raw_set("__index", lua.globals())?;
     env.set_metatable(Some(mt))?;

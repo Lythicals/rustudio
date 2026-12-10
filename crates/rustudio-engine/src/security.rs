@@ -784,24 +784,93 @@ pub fn check_set_quality(lua: &Lua) -> mlua::Result<()> {
 
 // ------------------------------------------------------------------ hooks
 
-/// Instance.new: a Player wants WritePlayer (`The current thread cannot
-/// create 'Player' (lacking capability WritePlayer)`).
+/// Whether `class` has a creation capability gate or special refusal.
+#[inline]
+pub fn has_create_restriction(class: &str) -> bool {
+    matches!(
+        class,
+        "Player"
+            | "AnimationPlayer"
+            | "AuroraScript"
+            | "AvatarAbilityRules"
+            | "Breakpoint"
+            | "CSGDictionaryService"
+            | "CustomLog"
+            | "DebuggerWatch"
+            | "ExplorerFilter"
+            | "FlyweightService"
+            | "FollowRotationBoneBehavior"
+            | "FollowTwistBoneBehavior"
+            | "InternalSyncItem"
+            | "NetworkClient"
+            | "Noise"
+            | "NonReplicatedCSGDictionaryService"
+            | "ParabolaAdornment"
+            | "PluginAction"
+            | "PluginCapabilities"
+            | "RTAnimationTracker"
+            | "RealtimeMedia"
+            | "RelativeGui"
+            | "StandalonePluginScripts"
+            | "StateMachineDefinition"
+            | "StudioAttachment"
+            | "StudioCallout"
+            | "TrackerStreamAnimation"
+            | "VideoDeviceInput"
+    )
+}
+
+/// Instance.new capability and special instantiation checks (Studio 0.747).
 pub fn check_create(lua: &Lua, class: &str) -> mlua::Result<()> {
-    // Identity only: rustudio's Lua wraps Instance.new (assets_cloud
-    // gates), so the nearest frame says nothing; no engine Lua makes Players.
+    if !has_create_restriction(class) {
+        return Ok(());
+    }
+    let th = lua.current_thread();
+    let l = state_of(&th);
+    let rust = caller_is_internal(l).is_none() && unsafe { ffi::lua_mainthread(l) == l };
+    if rust {
+        return Ok(());
+    }
+    match class {
+        "AuroraScript" => return Err(rt_err("This type can not be instantiated")),
+        "InternalSyncItem" => return Err(rt_err("Internal Permission is required for this feature.")),
+        "ParabolaAdornment" => {
+            if current(lua) < CORE {
+                return Err(rt_err("ParabolaAdornment may only be instantiated by CoreScripts at this time"));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let req = match class {
         "Player" => Some(Req { legacy: WRITE_PLAYER, sandbox: 0 }),
-        "NetworkClient" => Some(Req { legacy: PLUGIN, sandbox: 0 }),
+        "DebuggerWatch" => Some(Req { legacy: LOCAL_USER, sandbox: 0 }),
+        "NetworkClient" | "PluginAction" | "PluginCapabilities" | "StandalonePluginScripts" => {
+            Some(Req { legacy: PLUGIN, sandbox: 0 })
+        }
+        "CSGDictionaryService" | "FlyweightService" | "NonReplicatedCSGDictionaryService" => {
+            Some(Req { legacy: ROBLOX_ENGINE, sandbox: 0 })
+        }
+        "CustomLog" | "FollowRotationBoneBehavior" | "FollowTwistBoneBehavior" | "RealtimeMedia" => {
+            Some(Req { legacy: 0, sandbox: SB_INTERNAL_TEST })
+        }
+        "AnimationPlayer"
+        | "AvatarAbilityRules"
+        | "Breakpoint"
+        | "ExplorerFilter"
+        | "Noise"
+        | "RTAnimationTracker"
+        | "RelativeGui"
+        | "StateMachineDefinition"
+        | "StudioAttachment"
+        | "StudioCallout"
+        | "TrackerStreamAnimation"
+        | "VideoDeviceInput" => Some(Req { legacy: ROBLOX_SCRIPT, sandbox: 0 }),
         _ => None,
     };
     if let Some(req) = req {
         if let Some(cap) = req.missing(current(lua)) {
-            let th = lua.current_thread();
-            let l = state_of(&th);
-            let rust = caller_is_internal(l).is_none() && unsafe { ffi::lua_mainthread(l) == l };
-            if !rust {
-                return Err(denial("create", class, cap));
-            }
+            return Err(denial("create", class, cap));
         }
     }
     Ok(())
