@@ -2935,10 +2935,10 @@ pub struct LDockWidgetPluginGuiInfo {
     pub initial_dock_state: LEnumItem,
     pub initial_enabled: bool,
     pub initial_enabled_should_override_restore: bool,
-    pub floating_x_size: f32,
-    pub floating_y_size: f32,
-    pub min_width: f32,
-    pub min_height: f32,
+    pub floating_x_size: i32,
+    pub floating_y_size: i32,
+    pub min_width: i32,
+    pub min_height: i32,
 }
 from_ud!(LDockWidgetPluginGuiInfo, "DockWidgetPluginGuiInfo");
 
@@ -4460,11 +4460,19 @@ impl UserData for LRaycastResult {
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::ToString, |_, r, ()| {
+        m.add_meta_method(MetaMethod::ToString, |lua, r, ()| {
+            let live_name = if let Some(rf) = crate::runtime::opt_inst(&r.instance) {
+                crate::runtime::world(lua)
+                    .ok()
+                    .and_then(|w| w.d().dom.get_by_ref(rf).map(|i| i.name.clone()))
+                    .unwrap_or_default()
+            } else {
+                r.name.clone()
+            };
             let v = |p: Vec3| format!("{}, {}, {}", fmt_g(p.x as f64, 9), fmt_g(p.y as f64, 9), fmt_g(p.z as f64, 9));
             Ok(format!(
                 "RaycastResult{{{} @ {}; normal = {}; material = {}}}",
-                r.name,
+                live_name,
                 v(r.position),
                 v(r.normal),
                 r.material.as_ref().map(|m| m.name.as_str()).unwrap_or("")
@@ -5101,32 +5109,72 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     ti.set(
         "new",
         lua.create_function(|_, a: mlua::Variadic<Value>| {
-            if a.first().is_some_and(|v| num(v).is_none()) {
-                return Err(rt_err("TweenInfo.new first argument expects a number for time."));
-            }
-            let n = |i: usize, d: f64| a.get(i).and_then(num).unwrap_or(d);
-            let easing_style = enum_arg(a.get(1), "EasingStyle", "Quad")
-                .map_err(|_| rt_err("TweenInfo.new second argument expects Enum.EasingStyle input"))?;
+            let strict_num = |v: &Value| -> Option<f64> {
+                match v {
+                    Value::Number(n) => Some(*n),
+                    Value::Integer(n) => Some(*n as f64),
+                    _ => None,
+                }
+            };
+            let strict_enum = |v: &Value, ty: &str| -> Option<LEnumItem> {
+                if let Some(e) = ud::<LEnumItem>(v) {
+                    return (e.enum_type == ty).then_some(e);
+                }
+                let n = strict_num(v)?;
+                if !n.is_finite() || n < 0.0 || n >= u32::MAX as f64 {
+                    return None;
+                }
+                LEnumItem::from_value(ty, n.trunc() as u32)
+            };
+            let time = match a.first() {
+                None => 1.0,
+                Some(v) => strict_num(v)
+                    .ok_or_else(|| rt_err("TweenInfo.new first argument expects a number for time."))?,
+            };
+            let easing_style = match a.get(1) {
+                None => LEnumItem::from_name("EasingStyle", "Quad").unwrap(),
+                Some(v) => strict_enum(v, "EasingStyle")
+                    .ok_or_else(|| rt_err("TweenInfo.new second argument expects Enum.EasingStyle input"))?,
+            };
             if matches!(easing_style.name.as_str(), "Spring" | "Bezier") {
                 return Err(rt_err(
                     "TweenInfo.new does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier",
                 ));
             }
-            let easing_direction = enum_arg(a.get(2), "EasingDirection", "Out")
-                .map_err(|_| rt_err("TweenInfo.new third argument expects Enum.EasingDirection input"))?;
-            let rep_f = n(3, 0.0);
+            let easing_direction = match a.get(2) {
+                None => LEnumItem::from_name("EasingDirection", "Out").unwrap(),
+                Some(v) => strict_enum(v, "EasingDirection")
+                    .ok_or_else(|| rt_err("TweenInfo.new third argument expects Enum.EasingDirection input"))?,
+            };
+            let rep_f = match a.get(3) {
+                None => 0.0,
+                Some(v) => strict_num(v)
+                    .ok_or_else(|| rt_err("TweenInfo.new fourth arg should be a number for RepeatCount."))?,
+            };
             let repeat_count = if !rep_f.is_finite() || rep_f < i32::MIN as f64 || rep_f >= 2147483648.0 {
                 i32::MIN
             } else {
                 rep_f as i32
             };
+            let reverses = match a.get(4) {
+                None => false,
+                Some(Value::Boolean(b)) => *b,
+                Some(_) => {
+                    return Err(rt_err("TweenInfo.new fifth arg should be a boolean for Reverses."));
+                }
+            };
+            let delay_time = match a.get(5) {
+                None => 0.0,
+                Some(v) => strict_num(v)
+                    .ok_or_else(|| rt_err("TweenInfo.new sixth arg should be a number for DelayTime."))?,
+            };
             Ok(LTweenInfo {
-                time: n(0, 1.0),
+                time,
                 easing_style,
                 easing_direction,
                 repeat_count,
-                reverses: matches!(a.get(4), Some(Value::Boolean(true))),
-                delay_time: n(5, 0.0),
+                reverses,
+                delay_time,
             })
         })?,
     )?;
@@ -5372,11 +5420,19 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
                     }
                 },
             };
-            let n = |i: usize| a.get(i).and_then(num).unwrap_or(0.0) as f32;
+            let n = |i: usize| -> i32 {
+                let v = a.get(i).and_then(num).unwrap_or(0.0);
+                if v >= i32::MIN as f64 && v <= i32::MAX as f64 {
+                    v as i32
+                } else {
+                    i32::MIN
+                }
+            };
+            let truthy = |i: usize| !matches!(a.get(i), None | Some(Value::Nil | Value::Boolean(false)));
             Ok(LDockWidgetPluginGuiInfo {
                 initial_dock_state: dock_state,
-                initial_enabled: matches!(a.get(1), Some(Value::Boolean(true))),
-                initial_enabled_should_override_restore: matches!(a.get(2), Some(Value::Boolean(true))),
+                initial_enabled: truthy(1),
+                initial_enabled_should_override_restore: truthy(2),
                 floating_x_size: n(3),
                 floating_y_size: n(4),
                 min_width: n(5),

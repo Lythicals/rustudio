@@ -6371,7 +6371,7 @@ fn newindex_routed(
         // is a deprecated property in Roblox's reflection (e.g. `archivable`,
         // `brickColor`, `name`, `parent`, `className`, `localPlayer`), not
         // arbitrary auto-capitalized properties like `part.position`.
-        let lower_prop_exists = matches!(key, "name" | "parent" | "className" | "archivable")
+        let lower_prop_exists = (matches!(key, "name" | "parent" | "className" | "archivable") && !(class == "Terrain" && key == "name"))
             || rustudio_core::api::get()
                 .and_then(|a| a.lookup(class, key))
                 .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property);
@@ -7551,38 +7551,17 @@ pub(crate) fn model_pivot(w: &World, r: Ref) -> Xform {
         w.pivot_cache.set((r, rev, xf));
         return xf;
     }
-    // Studio's fallback: the centre of the parts' boxes (stack walk to avoid VecDeque heap alloc).
-    let (mut mn, mut mx) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    let mut any = false;
-    let mut small_stack = [Ref::none(); 32];
-    let mut sp = 0usize;
-    let mut overflow: Vec<Ref> = Vec::new();
-    for &c in root_inst.children() {
-        if sp < 32 {
-            small_stack[sp] = c;
-            sp += 1;
-        } else {
-            overflow.push(c);
-        }
-    }
-    while let Some(cur) = if !overflow.is_empty() {
-        overflow.pop()
-    } else if sp > 0 {
-        sp -= 1;
-        Some(small_stack[sp])
-    } else {
-        None
-    } {
+    // Adapted from `roblox-engine-emulator` (`src/lua/services.luau::R.PivotBasis`):
+    // a primary-less model with unset WorldPivot orients its default pivot to the
+    // first descendant BasePart whose world-axis XZ box covers the most ground,
+    // then centers the bounding box of all descendant BaseParts in that basis.
+    let mut parts: Vec<(Xform, Vec3)> = Vec::new();
+    let mut stack: Vec<Ref> = root_inst.children().iter().rev().copied().collect();
+    let mut best_basis: Option<Xform> = None;
+    let mut best_ground: f64 = -1.0;
+    while let Some(cur) = stack.pop() {
         let Some(i) = d.dom.get_by_ref(cur) else { continue };
-        for &c in i.children() {
-            if sp < 32 {
-                small_stack[sp] = c;
-                sp += 1;
-            } else {
-                overflow.push(c);
-            }
-        }
-        if i.class == "Part" || doc::is_a(&i.class, "BasePart") {
+        if (i.class == "Part" || doc::is_a(&i.class, "BasePart")) && i.class != "Terrain" {
             let cf = match i.properties.get(&k_cframe) {
                 Some(Variant::CFrame(cf)) => Some(*cf),
                 Some(_) => None,
@@ -7593,29 +7572,56 @@ pub(crate) fn model_pivot(w: &World, r: Ref) -> Xform {
             };
             if let Some(cf) = cf {
                 let xf = Xform::from_cframe(&cf);
-                let half = match i.properties.get(&k_size) {
-                    Some(Variant::Vector3(s)) => Vec3::new(s.x, s.y, s.z) * 0.5,
+                let size = match i.properties.get(&k_size) {
+                    Some(Variant::Vector3(s)) => Vec3::new(s.x, s.y, s.z),
                     Some(_) => Vec3::ZERO,
                     None => match d.prop_key(i.referent(), k_size) {
-                        Some(Variant::Vector3(s)) => Vec3::new(s.x, s.y, s.z) * 0.5,
+                        Some(Variant::Vector3(s)) => Vec3::new(s.x, s.y, s.z),
                         _ => Vec3::ZERO,
                     },
                 };
                 let m = xf.rot;
-                let ext = Vec3::new(
-                    m.x_axis.x.abs() * half.x + m.y_axis.x.abs() * half.y + m.z_axis.x.abs() * half.z,
-                    m.x_axis.y.abs() * half.x + m.y_axis.y.abs() * half.y + m.z_axis.y.abs() * half.z,
-                    m.x_axis.z.abs() * half.x + m.y_axis.z.abs() * half.y + m.z_axis.z.abs() * half.z,
-                );
-                mn = mn.min(xf.pos - ext);
-                mx = mx.max(xf.pos + ext);
-                any = true;
+                let gx = (m.x_axis.x.abs() as f64) * (size.x as f64)
+                    + (m.y_axis.x.abs() as f64) * (size.y as f64)
+                    + (m.z_axis.x.abs() as f64) * (size.z as f64);
+                let gz = (m.x_axis.z.abs() as f64) * (size.x as f64)
+                    + (m.y_axis.z.abs() as f64) * (size.y as f64)
+                    + (m.z_axis.z.abs() as f64) * (size.z as f64);
+                let ground = gx * gz;
+                if ground > best_ground {
+                    best_ground = ground;
+                    best_basis = Some(xf);
+                }
+                parts.push((xf, size * 0.5));
             }
         }
+        for &c in i.children().iter().rev() {
+            stack.push(c);
+        }
     }
-    let out = Xform {
-        pos: if any { (mn + mx) * 0.5 } else { Vec3::ZERO },
-        rot: glam::Mat3::IDENTITY,
+    let out = if let Some(basis) = best_basis {
+        let inv_rot = basis.rot.transpose();
+        let inv_pos = -(inv_rot * basis.pos);
+        let (mut mn, mut mx) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for (xf, half) in parts {
+            let rel_rot = inv_rot * xf.rot;
+            let rel_pos = inv_rot * xf.pos + inv_pos;
+            for corner in 0..8 {
+                let sx = if corner & 1 == 0 { -half.x } else { half.x };
+                let sy = if corner & 2 == 0 { -half.y } else { half.y };
+                let sz = if corner & 4 == 0 { -half.z } else { half.z };
+                let pt = rel_pos + rel_rot * Vec3::new(sx, sy, sz);
+                mn = mn.min(pt);
+                mx = mx.max(pt);
+            }
+        }
+        let center_local = (mn + mx) * 0.5;
+        Xform {
+            pos: basis.pos + basis.rot * center_local,
+            rot: basis.rot,
+        }
+    } else {
+        Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }
     };
     w.pivot_cache.set((r, rev, out));
     out
@@ -8563,7 +8569,13 @@ fn call_method_routed(
                 return Err(rt_err("Argument 1 missing or nil"));
             }
             let a = arg(&args, 1);
-            if a.is_nil() || matches!(&a, Value::UserData(u) if table_copy::is_script_proxy(u)) {
+            let is_nil_like = a.is_nil()
+                || matches!(&a, Value::Thread(_))
+                || matches!(
+                    crate::cmeta::type_name(&a).as_str(),
+                    "userdata" | "Enum" | "Enums"
+                );
+            if is_nil_like {
                 return one(Value::Boolean(true));
             }
             let Some(o) = opt_inst(&a) else {
@@ -8577,7 +8589,13 @@ fn call_method_routed(
                 return Err(rt_err("Argument 1 missing or nil"));
             }
             let a = arg(&args, 1);
-            if a.is_nil() || matches!(&a, Value::UserData(u) if table_copy::is_script_proxy(u)) {
+            let is_nil_like = a.is_nil()
+                || matches!(&a, Value::Thread(_))
+                || matches!(
+                    crate::cmeta::type_name(&a).as_str(),
+                    "userdata" | "Enum" | "Enums"
+                );
+            if is_nil_like {
                 return one(Value::Boolean(false));
             }
             let Some(o) = opt_inst(&a) else {
@@ -8820,7 +8838,7 @@ fn call_method_routed(
             if name == "SetPrimaryPartCFrame" {
                 let primary = primary_part_frame(lua, this, name)?;
                 move_model(lua, this, cf.0, Some(primary), true)?;
-            } else {
+            } else if class != "Terrain" {
                 pivot_to(lua, this, cf.0)?;
             }
             none()
@@ -10008,6 +10026,45 @@ pub fn luau_flags() {
     });
 }
 
+/// RAII guard that enables x86-64 SSE flush-to-zero (FTZ=1, DAZ=0, MXCSR bit 15)
+/// while Luau scripts compile and execute, matching Roblox's float environment
+/// (adapted from `roblox-engine-emulator` `src/lua/float_mode.rs`).
+pub struct FloatFlushGuard {
+    #[cfg(target_arch = "x86_64")]
+    prev: u32,
+}
+
+impl FloatFlushGuard {
+    #[inline]
+    pub fn enter() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut prev: u32 = 0;
+            unsafe {
+                std::arch::asm!("stmxcsr [{}]", in(reg) &mut prev, options(nostack, preserves_flags));
+                let next = (prev & !0x8040) | 0x8000;
+                if next != prev {
+                    std::arch::asm!("ldmxcsr [{}]", in(reg) &next, options(nostack, readonly, preserves_flags));
+                }
+            }
+            Self { prev }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for FloatFlushGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &self.prev, options(nostack, readonly, preserves_flags));
+        }
+    }
+}
 impl Runtime {
     pub fn new() -> Result<Self, String> {
         domains::plugin_api::freeze();
@@ -10272,6 +10329,33 @@ impl Runtime {
                     drop(msg);
                     ffi::lua_concat(l, 2);
                     ffi::lua_error(l);
+                }
+                if n >= 2 && ffi::lua_type(l, 2) != ffi::LUA_TNIL && ty1 == ffi::LUA_TSTRING {
+                    let is_inst = ffi::lua_type(l, 2) == ffi::LUA_TUSERDATA
+                        && (ffi::lua_userdatatag(l, 2) == crate::ltypes::INST_TAG
+                            || !ffi::lua_touserdatatagged(l, 2, crate::ltypes::INST_TAG).is_null());
+                    if !is_inst {
+                        let mut len = 0usize;
+                        let p = ffi::lua_tolstring(l, 1, &mut len);
+                        let creatable = !p.is_null()
+                            && std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len))
+                                .ok()
+                                .is_some_and(|raw| {
+                                    let cls = raw.split('\0').next().unwrap_or(raw);
+                                    !security::has_create_restriction(cls) && doc::is_script_creatable(cls)
+                                });
+                        if creatable {
+                            let got = crate::dtmeta::type_name_at_public(l, 2);
+                            if got != "Instance" {
+                                let msg = format!("invalid argument #2 to 'new' (Instance expected, got {got})");
+                                ffi::luaL_where(l, 1);
+                                ffi::lua_pushlstring(l, msg.as_ptr() as *const std::ffi::c_char, msg.len());
+                                drop(msg);
+                                ffi::lua_concat(l, 2);
+                                ffi::lua_error(l);
+                            }
+                        }
+                    }
                 }
                 if n == 1 && ty1 == ffi::LUA_TSTRING && !in_simulation() {
                     let mut len = 0usize;
@@ -10848,8 +10932,83 @@ impl Runtime {
         g.set(
             "__rs_report_callback_error",
             lua.create_function(|lua, (msg, co): (String, Thread)| {
-                let frames = thread_frames(lua, &co);
-                report_frames(lua, &rt_err(msg), frames);
+                let mut frames = thread_frames(lua, &co);
+                if frames.is_empty() {
+                    if let Some((path, line)) = error_origin(&msg) {
+                        frames.push((path.to_string(), line, None));
+                    }
+                }
+                let combined = if frames.is_empty() {
+                    msg.clone()
+                } else {
+                    let mut s = format!("{msg}\n    Stack Begin");
+                    for (path, line, func) in &frames {
+                        match func {
+                            Some(f) => s.push_str(&format!("\n    Script '{path}', Line {line} - function {f}")),
+                            None => s.push_str(&format!("\n    Script '{path}', Line {line}")),
+                        }
+                    }
+                    s.push_str("\n    Stack End");
+                    s
+                };
+                let target = {
+                    let Some(mut w) = lua.app_data_mut::<World>() else { return Ok(()) };
+                    w.output.push((Level::Error, combined));
+                    w.doc.as_ref().and_then(|d| {
+                        let root = d.dom.root_ref();
+                        let sc = d.find_child(root, "ScriptContext")?;
+                        if !w.listening.contains(&sc) {
+                            return None;
+                        }
+                        let path = match error_origin(&msg) {
+                            Some((p, _)) => p,
+                            None => frames.first().map(|f| f.0.as_str()).unwrap_or(""),
+                        };
+                        let mut cur = root;
+                        let mut found = !path.is_empty();
+                        for name in path.split('.') {
+                            let next = d
+                                .dom
+                                .get_by_ref(cur)
+                                .and_then(|parent| {
+                                    parent
+                                        .children()
+                                        .iter()
+                                        .copied()
+                                        .find(|&c| d.dom.get_by_ref(c).is_some_and(|ch| ch.name == name))
+                                })
+                                .or_else(|| d.find_child(cur, name));
+                            match next {
+                                Some(c) => cur = c,
+                                None => {
+                                    found = false;
+                                    break;
+                                }
+                            }
+                        }
+                        Some((sc, found.then_some(cur)))
+                    })
+                };
+                if let Some((sc, script)) = target {
+                    let trace: String = frames
+                        .iter()
+                        .map(|(path, line, func)| match func {
+                            Some(f) => format!("{path}, line {line} - function {f}\n"),
+                            None => format!("{path}, line {line}\n"),
+                        })
+                        .collect();
+                    let args = vec![
+                        Value::String(lua.create_string(&msg)?),
+                        Value::String(lua.create_string(&trace)?),
+                        match script {
+                            Some(s) => inst_value(lua, s)?,
+                            None => Value::Nil,
+                        },
+                    ];
+                    if let Some(mut w) = lua.app_data_mut::<World>() {
+                        w.fire(sc, "Error", args);
+                    }
+                }
                 Ok(())
             })?,
         )?;
@@ -12393,8 +12552,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         self.run_script_as(r, security::GAME)
     }
 
+
     /// `run_script` at identity `ident` (plugins run at security::PLUGIN).
     pub fn run_script_as(&self, r: Ref, ident: u8) {
+        let _flush = FloatFlushGuard::enter();
         let lua = &self.lua;
         if let Ok(mut w) = world(lua) {
             if !w.started.insert(r) {
@@ -12731,6 +12892,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
 
     /// Runs domain step, pending dispatches, and due timers using the current frame time.
     pub fn step_timers_body(&self, dt: f64) {
+        let _flush = FloatFlushGuard::enter();
         let lua = &self.lua;
         let (now, realtime) = {
             let Some(w) = lua.app_data_ref::<World>() else {
@@ -13253,6 +13415,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
 
     /// Runs deferred threads and queued signal fires for at most `max_rounds` rounds.
     pub fn dispatch_rounds(&self, max_rounds: usize) {
+        let _flush = FloatFlushGuard::enter();
         let lua = &self.lua;
         for _ in 0..max_rounds {
             let starting: Vec<Ref> = lua
@@ -13540,7 +13703,25 @@ fn report(lua: &Lua, e: &mlua::Error) {
 /// frame, "Stack End". With no frames known, the error's own "Name:line".
 fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Option<String>)>) {
     let _scope = rustudio_core::bench::scope("script_error_report");
-    let msg = describe_error(e);
+    let raw_msg = describe_error(e);
+    let msg = if raw_msg.is_empty()
+        || matches!(raw_msg.as_str(), "nil" | "true" | "false" | "<nil>")
+        || raw_msg.starts_with("table: 0x")
+        || raw_msg.starts_with("userdata: 0x")
+        || raw_msg.starts_with("function: 0x")
+        || raw_msg.starts_with("thread: 0x")
+        || raw_msg.starts_with("buffer: 0x")
+        || raw_msg.starts_with("<table ")
+        || raw_msg.starts_with("<userdata ")
+        || raw_msg.starts_with("<function ")
+        || raw_msg.starts_with("<thread ")
+        || raw_msg.starts_with("<buffer ")
+        || raw_msg.starts_with("vector(")
+    {
+        "Error occurred, no output from Luau.".to_string()
+    } else {
+        raw_msg
+    };
     if frames.is_empty() {
         if let Some((path, line)) = error_origin(&msg) {
             frames.push((path.to_string(), line, None));
@@ -13548,10 +13729,11 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
             frames.push((path, line, None));
         }
     }
+    let fallback_script = security::current_script(lua);
     let target = {
         let Some(mut w) = lua.app_data_mut::<World>() else { return };
-        w.output.push((Level::Error, msg.clone()));
-        if !frames.is_empty() {
+        if w.mode == RunMode::Edit {
+            w.output.push((Level::Error, msg.clone()));
             let mark = STACK_MARK;
             w.output.push((Level::Info, format!("{mark}Stack Begin")));
             for (path, line, func) in &frames {
@@ -13562,6 +13744,16 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
                 w.output.push((Level::Info, format!("{mark}{text}  —  {path}:{line}")));
             }
             w.output.push((Level::Info, format!("{mark}Stack End")));
+        } else {
+            let mut combined = format!("{msg}\n    Stack Begin");
+            for (path, line, func) in &frames {
+                match func {
+                    Some(f) => combined.push_str(&format!("\n    Script '{path}', Line {line} - function {f}")),
+                    None => combined.push_str(&format!("\n    Script '{path}', Line {line}")),
+                }
+            }
+            combined.push_str("\n    Stack End");
+            w.output.push((Level::Error, combined));
         }
         // ScriptContext.Error(message, stackTrace, script): the script from
         // the message's "Full.Name:line:" prefix when it resolves.
@@ -13577,6 +13769,9 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
                 Some((p, _)) => p,
                 None => frames.first().map(|f| f.0.as_str()).unwrap_or(""),
             };
+            if path.is_empty() {
+                return Some((sc, fallback_script.filter(|&r| d.exists(r))));
+            }
             let mut cur = root;
             let mut found = !path.is_empty();
             for name in path.split('.') {
@@ -16355,18 +16550,21 @@ mod tests {
     #[test]
     fn error_stack_lines() {
         let out = run("local function inner()\n\terror(\"deep\")\nend\nlocal function outer()\n\tinner()\nend\nouter()\n");
-        let text: Vec<String> = out.iter().map(|(_, s)| s.replace(STACK_MARK, "")).collect();
-        let at = text.iter().position(|t| t == "Stack Begin").expect("stack");
+        let combined = out
+            .iter()
+            .find_map(|(lvl, s)| (*lvl == Level::Error && s.contains("Stack Begin")).then_some(s.as_str()))
+            .expect("stack");
+        let lines: Vec<&str> = combined.lines().collect();
         assert_eq!(
-            &text[at..at + 5],
+            &lines[1..],
             &[
-                "Stack Begin".to_string(),
-                "Script 'ServerScriptService.T', Line 2 - function inner  —  ServerScriptService.T:2".to_string(),
-                "Script 'ServerScriptService.T', Line 5 - function outer  —  ServerScriptService.T:5".to_string(),
-                "Script 'ServerScriptService.T', Line 7  —  ServerScriptService.T:7".to_string(),
-                "Stack End".to_string(),
+                "    Stack Begin",
+                "    Script 'ServerScriptService.T', Line 2 - function inner",
+                "    Script 'ServerScriptService.T', Line 5 - function outer",
+                "    Script 'ServerScriptService.T', Line 7",
+                "    Stack End",
             ],
-            "{text:?}"
+            "{lines:?}"
         );
     }
 
@@ -16478,7 +16676,7 @@ mod legacy_tests {
             print('closest', c.X, c.Y, c.Z)\n\
             local m = Instance.new('Model'); p.Parent = m; m.Parent = workspace\n\
             print('pivot', m.WorldPivot.Position.X)\n\
-            local f = Instance.new('Frame')\n\
+            local sg = Instance.new('ScreenGui', game:GetService('StarterGui')); local f = Instance.new('Frame', sg)\n\
             print('tween', f:TweenSize(UDim2.new(0, 100, 0, 50), 'Out', 'Quad', 0.1), f:TweenSize(UDim2.new(0, 10, 0, 5), 'Out', 'Quad', 0.1, false))\n\
             local r15h = Instance.new('Humanoid'); local ra = Instance.new('Part'); ra.Name = 'RightHand'; local ut = Instance.new('Part'); ut.Name = 'UpperTorso'\n\
             print('limb', r15h:GetLimb(Instance.new('Part')).Name, r15h:GetLimb(ra).Name, r15h:GetLimb(ut).Name)\n\

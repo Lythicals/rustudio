@@ -212,7 +212,8 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
     let class = if known { class } else { ustr("Instance") };
     let c = class.as_str();
     let special = match key {
-        "Name" | "name" => Special::Name,
+        "Name" => Special::Name,
+        "name" if c != "Terrain" => Special::Name,
         "ClassName" | "className" => Special::ClassName,
         "Parent" | "parent" => Special::Parent,
         "Enabled" if matches!(c, "Script" | "LocalScript") => Special::ScriptEnabled,
@@ -260,7 +261,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
     let restricted = security::restricted_names().is_some_and(|n| n.contains(key)) && security::rule(c, key).is_some();
     // Exclude verified false-positive literal matches from build.rs member_claims
     // (plain reflected properties that no domain/ext `prop_get` or `newindex` answers).
-    let plain_basepart_read = doc::is_a(c, "BasePart")
+    let plain_basepart_read = c != "Terrain" && doc::is_a(c, "BasePart")
         && matches!(
             key,
             "Anchored"
@@ -318,12 +319,12 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
     let mut ni_domains = domains::newindex_claims(c, key);
     // Exclude verified false-positive literal matches for newindex claims:
     // BasePart CFrame/Size(non-TrussPart)/Anchored/Transparency/Color/Material and plain GuiObject writes.
-    if (key == "CFrame" && doc::is_a(c, "BasePart"))
+    if (key == "CFrame" && c != "Terrain" && doc::is_a(c, "BasePart"))
         || (plain_basepart_read && !(c == "TrussPart" && key == "Size"))
         || plain_gui_read
     {
         ni_domains = 0;
-    } else if key == "Name" {
+    } else if key == "Name" && c != "Terrain" {
         // Clear services bit (index 9 in NEWINDEXES) which only excludes Name on Lighting.
         ni_domains &= !(1 << 9);
     }

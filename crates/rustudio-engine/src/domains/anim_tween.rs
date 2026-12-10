@@ -518,13 +518,29 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "__rs_tween_ease",
         lua.create_function(|_, (a, s, d): (f64, Value, Value)| {
-            let style = enum_name(&s, "Quad");
+            let resolve = |v: &Value, ty: &str, dflt: &str| -> String {
+                if let Some(e) = ud::<LEnumItem>(v) {
+                    return e.name;
+                }
+                match v {
+                    Value::String(st) => st.to_str().ok().map(|x| x.to_string()).unwrap_or_else(|| dflt.to_string()),
+                    Value::Integer(n) => LEnumItem::from_value(ty, *n as u32)
+                        .map(|e| e.name)
+                        .unwrap_or_else(|| dflt.to_string()),
+                    Value::Number(n) => LEnumItem::from_value(ty, n.trunc() as u32)
+                        .map(|e| e.name)
+                        .unwrap_or_else(|| dflt.to_string()),
+                    _ => dflt.to_string(),
+                }
+            };
+            let style = resolve(&s, "EasingStyle", "Quad");
             if matches!(style.as_str(), "Spring" | "Bezier") {
                 return Err(rt_err(
                     "TweenService:GetValue does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier",
                 ));
             }
-            Ok(ease(a, &style, &enum_name(&d, "Out")))
+            let dir = resolve(&d, "EasingDirection", "Out");
+            Ok(ease(a, &style, &dir))
         })?,
     )?;
     Ok(())

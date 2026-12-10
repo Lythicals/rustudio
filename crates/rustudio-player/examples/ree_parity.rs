@@ -476,7 +476,14 @@ fn make_parity_doc(
 
 fn run_edit_probe(code: &str, opts: &ProbeOpts, wall_limit: Duration) -> (Vec<String>, bool, Option<String>) {
     let started = Instant::now();
-    let doc = make_parity_doc(false, false, false, false);
+    let mut doc = make_parity_doc(false, false, false, false);
+    let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap_or_else(|| doc.dom.root_ref());
+    let script_ref = doc.dom.insert(
+        sss,
+        InstanceBuilder::new("Script")
+            .with_name("Probe")
+            .with_property("Source", Variant::String(code.to_string())),
+    );
     let rt = match Runtime::new() {
         Ok(r) => r,
         Err(e) => return (Vec::new(), false, Some(format!("Runtime::new failed: {e}"))),
@@ -493,19 +500,33 @@ fn run_edit_probe(code: &str, opts: &ProbeOpts, wall_limit: Duration) -> (Vec<St
     let ident = opts.identity.unwrap_or(security::PLUGIN_IDENT);
     let err = security::with_main_identity(&rt.lua, ident, || {
         let env = rustudio_engine::globals_parity::harness_env(&rt.lua)?;
-        let f = rt.lua.load(code).set_name("=harness").set_environment(env).into_function()?;
+        if let Ok(sv) = rustudio_engine::runtime::inst_value(&rt.lua, script_ref) {
+            let _ = env.set("script", sv);
+        }
+        let f = rt.lua.load(code).set_name("=ServerScriptService.Probe").set_environment(env).into_function()?;
         let th = rustudio_engine::runtime::domains::assets_cloud::scene::create_thread(&rt.lua, f)?;
+        security::set(&th, ident);
+        security::set_script(&rt.lua, &th, Some(script_ref));
         th.resume::<mlua::MultiValue>(()).map(|_| ())
     })
     .err()
     .map(|e| rustudio_engine::runtime::describe_error(&e));
+    rustudio_engine::runtime::domains::services::flush_output(&rt.lua);
     rt.dispatch();
 
     let mut lines = Vec::new();
     let mut done = false;
-    if let Some(mut w) = rt.world_mut() {
-        drain_world_output(&mut w.output, &mut lines, &mut done);
-    }
+    let mut out_cursor = 0usize;
+    let collect_out = |rt: &Runtime, out_cursor: &mut usize, lines: &mut Vec<String>, done: &mut bool| {
+        if let Some(w) = rt.world_mut() {
+            if w.output.len() > *out_cursor {
+                let mut tmp = w.output[*out_cursor..].to_vec();
+                *out_cursor = w.output.len();
+                drain_world_output(&mut tmp, lines, done);
+            }
+        }
+    };
+    collect_out(&rt, &mut out_cursor, &mut lines, &mut done);
 
     let dt = 1.0 / 60.0;
     let max_steps = 300 * 60;
@@ -516,17 +537,20 @@ fn run_edit_probe(code: &str, opts: &ProbeOpts, wall_limit: Duration) -> (Vec<St
         if done || started.elapsed() >= wall_limit {
             break;
         }
+        rustudio_core::sim_clock::advance();
         rt.advance_time(dt);
         if let Some(rs) = rs_ref {
             rt.fire(rs, "RenderStepped", vec![mlua::Value::Number(dt)]);
             rt.fire(rs, "PreRender", vec![mlua::Value::Number(dt)]);
             rt.dispatch();
             rt.fire(rs, "Heartbeat", vec![mlua::Value::Number(dt)]);
+            rt.dispatch();
         }
+        let _ = rustudio_engine::runtime::domains::services::step(&rt.lua, dt);
+        rt.dispatch();
         rt.step_timers_body(dt);
-        if let Some(mut w) = rt.world_mut() {
-            drain_world_output(&mut w.output, &mut lines, &mut done);
-        }
+        rt.dispatch();
+        collect_out(&rt, &mut out_cursor, &mut lines, &mut done);
     }
     let _ = rt.leave();
     (lines, done, err)
@@ -562,6 +586,7 @@ fn run_single_probe(
         return run_edit_probe(&code, &opts, wall_limit);
     }
 
+    rustudio_core::sim_clock::set_active(opts.timeout.is_none());
     let started = Instant::now();
     let mut game = Game::new(None);
     game.doc = make_parity_doc(false, false, mode == Mode::Server, false);
@@ -584,6 +609,7 @@ fn run_single_probe(
             // (matches Roblox Studio's playing client, where the character and
             // default camera have already spawned before the probe runs).
             for _ in 0..8 {
+                rustudio_core::sim_clock::advance();
                 game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
             }
             game.log.clear();
@@ -601,6 +627,7 @@ fn run_single_probe(
         if done || started.elapsed() >= wall_limit {
             break;
         }
+        rustudio_core::sim_clock::advance();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         drain_parity_logs(&mut game.log, &mut lines, &mut done);
     }
@@ -637,6 +664,7 @@ fn run_loopback_probe(
     );
 
     let include_baseplate = name == "character_tools" || name == "character_spawn";
+    rustudio_core::sim_clock::set_active(opts.timeout.is_none());
     let started = Instant::now();
     let mut game = Game::new(None);
     game.doc = make_parity_doc(include_baseplate, opts.joints_off, true, true);
@@ -653,6 +681,7 @@ fn run_loopback_probe(
             .with_property("Source", Variant::String(server_code)),
     );
     let sp = game.doc.find_child(root, "StarterPlayer").unwrap();
+    let _ = rustudio_core::default_scripts::insert_player_scripts(&mut game.doc);
     let sps = game.doc.find_child(sp, "StarterPlayerScripts").unwrap();
     game.doc.dom.insert(
         sps,
@@ -678,6 +707,7 @@ fn run_loopback_probe(
         if done || started.elapsed() >= wall_limit {
             break;
         }
+        rustudio_core::sim_clock::advance();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         drain_parity_logs(&mut game.log, &mut lines, &mut done);
     }
@@ -820,6 +850,7 @@ fn evaluate_probe(
 }
 
 fn worker_loop(ree: &Path, wall_timeout_s: f64, want_diff: bool) {
+    rustudio_core::sim_clock::enable(1.0 / 60.0);
     let prelude = std::fs::read_to_string(ree.join("tools/parity/prelude.luau"))
         .expect("read prelude.luau");
     let loopback_helpers = std::fs::read_to_string(ree.join("tools/parity/loopback.luau"))

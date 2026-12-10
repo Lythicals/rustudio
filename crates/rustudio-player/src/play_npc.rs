@@ -591,6 +591,7 @@ impl Game {
         };
         // Humanoids whose Jump latch the state machine used up this frame.
         let mut jump_spent: Vec<Ref> = Vec::new();
+        let mut sit_spent: Vec<Ref> = Vec::new();
         for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
             let h_inst = self.doc.dom.get_by_ref(humanoid);
             let f = |name: rbx_dom_weak::Ustr, d: f32| {
@@ -671,7 +672,12 @@ impl Game {
             let is_off = |name: &str| off.is_some_and(|set| set.contains(name));
             let jump_allowed = jump_velocity > 0.0 && !is_off("Jumping");
             let jump = (std::mem::take(&mut n.jump) || jump_prop) && jump_allowed;
-            let sit_eff = sit && !is_off("Seated");
+            let unseat_jump = jump && sit && n.hum.state == State::Seated;
+            if unseat_jump {
+                sit_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "Sit"));
+            }
+            let sit_eff = sit && !unseat_jump && !is_off("Seated");
             let platform_eff = platform && !is_off("PlatformStanding");
             let (in_water, submerged) = s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, n.shape.root_size);
             let inp = FrameIn {
@@ -739,7 +745,7 @@ impl Game {
                 None => 1,
             };
             if let Some((from, to)) = change {
-                n.last_speed = -1.0;
+                n.last_speed = if to == State::Running { 0.0 } else { -1.0 };
                 s.npcs.events.push(NpcEvent::State(humanoid, from, to));
             }
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
@@ -786,6 +792,13 @@ impl Game {
             }
             self.doc.mark_prop(humanoid, ustr("Jump"));
             self.record(RepOp::Prop(humanoid, "Jump".into()));
+        }
+        for humanoid in sit_spent {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                inst.properties.insert(ustr("Sit"), Variant::Bool(false));
+            }
+            self.doc.mark_prop(humanoid, ustr("Sit"));
+            self.record(RepOp::Prop(humanoid, "Sit".into()));
         }
     }
 

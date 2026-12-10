@@ -1963,6 +1963,11 @@ pub fn on_leave(lua: &Lua) {
     }
 }
 
+/// Flushes pending session output lines into LogService history and `MessageOut`.
+pub fn flush_output(lua: &Lua) {
+    let _ = capture_output(lua);
+}
+
 // ------------------------------------------------------------------ HTTP
 
 /// Roblox `Secret` datatype returned by `HttpService:GetSecret(key)`.
@@ -3718,29 +3723,82 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         return Ok(true);
     }
-    if class == "Terrain"
-        && matches!(
-            key,
+    if class == "Terrain" {
+        // Studio validates property types on Terrain, then keeps Terrain's fixed values
+        // without firing Changed (except Color, and BrickColor resetting a non-default Color).
+        let cast_err = |expected: &str| {
+            rt_err(format!(
+                "Unable to assign property {key}. {expected} expected, got {}",
+                crate::cmeta::type_name(value)
+            ))
+        };
+        match key {
+            "Name" => {
+                if !matches!(value, Value::String(_) | Value::Number(_) | Value::Integer(_)) {
+                    return Err(cast_err("string"));
+                }
+                return Ok(true);
+            }
+            "Size" | "Position" | "Orientation" | "Rotation" | "Velocity" | "RotVelocity" => {
+                if crate::ltypes::v3_opt(value).is_none() {
+                    return Err(cast_err("Vector3"));
+                }
+                return Ok(true);
+            }
+            "CFrame" => {
+                if crate::ltypes::cframe_value(value).is_none() {
+                    return Err(cast_err("CoordinateFrame"));
+                }
+                return Ok(true);
+            }
+            "Material" => {
+                let _ = lua_to_variant("Material", value, rbx_dom_weak::types::VariantType::Enum, Some("Material"), None)?;
+                return Ok(true);
+            }
+            "BrickColor" | "brickColor" => {
+                if opt_ud::<crate::ltypes::LBrickColor>(value).is_none() {
+                    return Err(cast_err("BrickColor"));
+                }
+                if key == "BrickColor" {
+                    let def_c = rbx_dom_weak::types::Color3::new(163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0);
+                    let reset = {
+                        let mut w = world(lua)?;
+                        let cur = w.d().prop(r, "Color");
+                        let non_def = match cur {
+                            Some(Variant::Color3(c)) => (c.r - def_c.r).abs() > 1e-4 || (c.g - def_c.g).abs() > 1e-4 || (c.b - def_c.b).abs() > 1e-4,
+                            Some(Variant::Color3uint8(c)) => c.r != 163 || c.g != 162 || c.b != 165,
+                            _ => false,
+                        };
+                        if non_def {
+                            if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+                                i.properties.insert(rbx_dom_weak::ustr("Color"), Variant::Color3(def_c));
+                            }
+                            w.dm().mark_prop(r, rbx_dom_weak::ustr("Color"));
+                        }
+                        non_def
+                    };
+                    if reset {
+                        let mut w = world(lua)?;
+                        w.fire(r, "Changed", vec![Value::String(lua.create_string("BrickColor")?)]);
+                        w.fire(r, "Changed:BrickColor", vec![]);
+                        w.fire(r, "Changed", vec![Value::String(lua.create_string("Color")?)]);
+                        w.fire(r, "Changed:Color", vec![]);
+                    }
+                }
+                return Ok(true);
+            }
             "Anchored"
-                | "Archivable"
-                | "CFrame"
-                | "CanCollide"
-                | "Elasticity"
-                | "Friction"
-                | "Locked"
-                | "Material"
-                | "Name"
-                | "Orientation"
-                | "Position"
-                | "Reflectance"
-                | "RotVelocity"
-                | "Rotation"
-                | "Size"
-                | "Transparency"
-                | "Velocity"
-        )
-    {
-        return Ok(true);
+            | "Archivable"
+            | "CanCollide"
+            | "Elasticity"
+            | "Friction"
+            | "Locked"
+            | "Reflectance"
+            | "Transparency" => {
+                return Ok(true);
+            }
+            _ => {}
+        }
     }
     if class == "TextFilterResult" && key == "Parent" {
         return Err(rt_err("Cannot change Parent of type TextFilterResult"));
@@ -4556,6 +4614,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     tag_and_service_events(lua)?;
+    capture_output(lua)?;
     flush_item_changed(lua)?;
     pump_streams(lua)?;
     if state(lua).is_ok_and(|st| st.has_collections) {

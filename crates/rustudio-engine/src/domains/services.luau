@@ -311,6 +311,7 @@ function M.ResetPropertyToDefault(self, prop)
 		fail(string.format("Invalid argument to ResetPropertyToDefault(): %s.%s is read-only", self.ClassName, prop))
 	end
 	if prop == "Parent" then self.Parent = nil return end
+	if self.ClassName == "Player" and prop == "FrustumStreaming" then fail("Variant cast failed") end
 	local d = default_instance(self.ClassName)
 	if not d then return end
 	local ok, def = pcall(function() return d[prop] end)

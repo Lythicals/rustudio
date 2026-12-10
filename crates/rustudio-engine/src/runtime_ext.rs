@@ -4896,17 +4896,13 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
 /// Both `Model:GetModelCFrame()` (returns `cf`) and `Model:GetExtentsSize()`
 /// (returns `size`) share this exact box in Roblox.
 fn model_bounding_box(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Vec3)> {
-    let rot = {
+    let pivot = {
         let w = world(lua)?;
-        let d = w.d();
-        match d.prop(r, "PrimaryPart") {
-            Some(Variant::Ref(pp)) if pp.is_some() => rustudio_render::scene::xform_of(d, pp)
-                .map(|xf| xf.rot)
-                .unwrap_or(glam::Mat3::IDENTITY),
-            _ => glam::Mat3::IDENTITY,
-        }
+        super::model_pivot(&w, r)
     };
+    let rot = pivot.rot;
     let inv_rot = rot.transpose();
+    let inv_pos = -(inv_rot * pivot.pos);
     let boxes = super::model_parts_map(lua, r, |d, p, class| {
         if class == "Terrain" {
             return None;
@@ -4914,15 +4910,20 @@ fn model_bounding_box(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Vec3)> {
         let xf = rustudio_render::scene::xform_of(d, p)?;
         let size = rustudio_render::scene::vec3_of(d.prop(p, "Size")).unwrap_or(Vec3::ONE);
         let xf = geometry_box(d, p, class, xf, size);
-        let c_local = inv_rot * xf.pos;
-        let rel = inv_rot * xf.rot;
+        let rel_rot = inv_rot * xf.rot;
+        let rel_pos = inv_rot * xf.pos + inv_pos;
         let half = size * 0.5;
-        let ext = Vec3::new(
-            rel.x_axis.x.abs() * half.x + rel.y_axis.x.abs() * half.y + rel.z_axis.x.abs() * half.z,
-            rel.x_axis.y.abs() * half.x + rel.y_axis.y.abs() * half.y + rel.z_axis.y.abs() * half.z,
-            rel.x_axis.z.abs() * half.x + rel.y_axis.z.abs() * half.y + rel.z_axis.z.abs() * half.z,
-        );
-        Some((c_local - ext, c_local + ext))
+        let mut plo = Vec3::splat(f32::INFINITY);
+        let mut phi = Vec3::splat(f32::NEG_INFINITY);
+        for corner in 0..8 {
+            let sx = if corner & 1 == 0 { -half.x } else { half.x };
+            let sy = if corner & 2 == 0 { -half.y } else { half.y };
+            let sz = if corner & 4 == 0 { -half.z } else { half.z };
+            let pt = rel_pos + rel_rot * Vec3::new(sx, sy, sz);
+            plo = plo.min(pt);
+            phi = phi.max(pt);
+        }
+        Some((plo, phi))
     })?;
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -4931,10 +4932,10 @@ fn model_bounding_box(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Vec3)> {
         hi = hi.max(b);
     }
     if !lo.is_finite() {
-        return Ok((Xform { pos: Vec3::ZERO, rot }, Vec3::ZERO));
+        return Ok((pivot, Vec3::ZERO));
     }
     let center_local = (lo + hi) * 0.5;
-    let center_world = rot * center_local;
+    let center_world = pivot.pos + rot * center_local;
     Ok((Xform { pos: center_world, rot }, hi - lo))
 }
 

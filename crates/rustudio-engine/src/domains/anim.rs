@@ -780,17 +780,17 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         }
         let _ = fresh;
         if let Some(to) = next {
-            if cur_state == "Seated" && sit_set {
+            if (cur_state == "Seated" || to == "Dead") && sit_set {
                 store_prop(lua, h, "Sit", Variant::Bool(false))?;
             }
-            if cur_state == "PlatformStanding" && ps_set {
+            if (cur_state == "PlatformStanding" || to == "Dead") && ps_set {
                 store_prop(lua, h, "PlatformStand", Variant::Bool(false))?;
             }
             if jump_set {
                 store_prop(lua, h, "Jump", Variant::Bool(false))?;
             }
             if to == "Dead" {
-                if lost_neck && health > 0.0 {
+                if health > 0.0 {
                     store_prop(lua, h, "Health", Variant::Float32(0.0))?;
                     world(lua)?.fire(h, "HealthChanged", vec![Value::Number(0.0)]);
                 }

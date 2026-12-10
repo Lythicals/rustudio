@@ -2229,7 +2229,11 @@ impl Game {
             Vec::new()
         };
         let client_names: Vec<String> = if multi_client {
-            (0..client_count).map(|i| format!("Player{}", i + 1)).collect()
+            if client_count == 1 && custom_user_ids.is_some() {
+                vec!["Player".to_string()]
+            } else {
+                (0..client_count).map(|i| format!("Player{}", i + 1)).collect()
+            }
         } else {
             Vec::new()
         };
@@ -5296,10 +5300,17 @@ impl Game {
         if already_dead {
             return;
         }
-        let break_joints = !matches!(
-            self.doc.prop(humanoid, "BreakJointsOnDeath"),
+        let eval_on = !matches!(
+            self.doc.prop(humanoid, "EvaluateStateMachine"),
             Some(Variant::Bool(false))
         );
+        let break_joints = eval_on
+            && !matches!(
+                self.doc.prop(humanoid, "BreakJointsOnDeath"),
+                Some(Variant::Bool(false))
+            );
+        let sit_was = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)));
+        let ps_was = matches!(self.doc.prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)));
         let health = match self.doc.prop(humanoid, "Health") {
             Some(Variant::Float32(v)) => v,
             Some(Variant::Float64(v)) => v as f32,
@@ -5311,7 +5322,19 @@ impl Game {
             if let Some(mut w) = rt.world_mut() {
                 w.humanoid_states.insert(humanoid, "Dead");
             }
+            if sit_was {
+                rt.apply_prop(humanoid, "Sit", Variant::Bool(false));
+            }
+            if ps_was {
+                rt.apply_prop(humanoid, "PlatformStand", Variant::Bool(false));
+            }
         });
+        if sit_was {
+            self.record(RepOp::Prop(humanoid, "Sit".into()));
+        }
+        if ps_was {
+            self.record(RepOp::Prop(humanoid, "PlatformStand".into()));
+        }
         if !break_joints {
             if health != 0.0 {
                 self.with_side(Side::Server, |rt, _, _| {
@@ -5319,6 +5342,10 @@ impl Game {
                     rt.dispatch();
                 });
                 self.record(RepOp::Prop(humanoid, "Health".into()));
+            } else if sit_was || ps_was {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rt.dispatch();
+                });
             }
             self.npc_remove(model);
             return;
@@ -8266,6 +8293,7 @@ impl Game {
         self.server_front();
         let r = self.with_side(side, |rt, _, _| {
             // The given identity, for this chunk and what it spawns.
+            let _flush = rustudio_engine::runtime::FloatFlushGuard::enter();
             let out = rustudio_engine::runtime::security::with_main_identity(&rt.lua, id, || {
                 // Scripts' _G and shared, with every host global.
                 let env = rustudio_engine::globals_parity::harness_env(&rt.lua)?;

@@ -291,6 +291,7 @@ fn parse(text: &str) -> Option<Rules> {
     let poco = Req { legacy: 0, sandbox: SB_PLUGIN_OR_OPEN_CLOUD };
     let rscript = Req { legacy: ROBLOX_SCRIPT, sandbox: 0 };
     let itest = Req { legacy: 0, sandbox: SB_INTERNAL_TEST };
+    let rengine = Req { legacy: ROBLOX_ENGINE, sandbox: 0 };
     let overrides: &[(&str, &str, MKind, Req, Req, bool)] = &[
         ("Instance", "AttributesSerialize", MKind::Property, free, free, true),
         ("Instance", "DefinesCapabilities", MKind::Property, free, free, true),
@@ -308,6 +309,9 @@ fn parse(text: &str) -> Option<Rules> {
         ("Decal", "RoughnessMapContent", MKind::Property, free, poco, false),
         ("Players", "BanningEnabled", MKind::Property, poco, poco, false),
         ("Players", "UseStrafingAnimations", MKind::Property, poco, poco, false),
+        ("Player", "AgeChecked", MKind::Property, free, rengine, false),
+        ("Player", "HasRobloxSubscription", MKind::Property, free, rengine, false),
+        ("Player", "User", MKind::Property, free, rengine, false),
         ("SoundService", "DefaultListenerLocation", MKind::Property, poco, poco, false),
         ("StarterPlayer", "CreateDefaultPlayerModule", MKind::Property, poco, poco, false),
         ("Terrain", "Decoration", MKind::Property, free, poco, false),

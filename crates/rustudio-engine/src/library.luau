@@ -33,7 +33,8 @@ function version() return "0.2.0 (rustudio)" end
 local rs_plugin_asset = __rs_plugin_asset
 function printidentity(prefix)
     local id = rs_identity()
-    print((prefix or "Current identity is") .. " " .. id)
+    local label = if type(prefix) == "string" or type(prefix) == "number" then tostring(prefix) else "Current identity is"
+    print(label .. " " .. id)
     if id == 5 then print("Current asset id is " .. rs_plugin_asset()) end
 end
 function LoadLibrary(name)
@@ -384,7 +385,7 @@ local function gui_cast_name(v)
     elseif t == "Enum" or t == "Enums" or t == "thread" or t == "userdata" then return "null"
     else return t end
 end
-local function gui_tween(obj, goals, dir, style, t, override, cb)
+local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
     if cb ~= nil and type(cb) ~= "function" then
         local cn = gui_cast_name(cb)
         if cn ~= "null" then
@@ -401,18 +402,43 @@ local function gui_tween(obj, goals, dir, style, t, override, cb)
             error("Unable to cast " .. gui_cast_name(override) .. " to bool", 0)
         end
     end
+    local dur = 1
+    if t ~= nil then
+        if type(t) == "number" then
+            dur = t
+        else
+            error("Unable to cast " .. gui_cast_name(t) .. " to float", 0)
+        end
+    end
+    local function enum_of(e, v, default)
+        if v == nil then return default end
+        if typeof(v) == "EnumItem" then
+            if tostring(v.EnumType) ~= e then
+                error("Unable to cast " .. tostring(v.EnumType) .. " to " .. e, 0)
+            end
+            return v
+        end
+        if type(v) == "string" then
+            local ok, item = pcall(function() return Enum[e][v] end)
+            if ok and item then return item end
+            error("Unable to cast string to " .. e, 0)
+        end
+        error("Unable to cast " .. gui_cast_name(v) .. " to " .. e, 0)
+    end
+    local style_item = enum_of("EasingStyle", style, Enum.EasingStyle.Quad)
+    local dir_item = enum_of("EasingDirection", dir, Enum.EasingDirection.Out)
+    if style_item == Enum.EasingStyle.Spring or style_item == Enum.EasingStyle.Bezier then
+        error("GuiObject:" .. method_name .. " does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier", 0)
+    end
+    if not obj:IsDescendantOf(game) then
+        error("Can only tween objects in the workspace", 0)
+    end
     local running = gui_tweens[obj]
     if running and not running.done then
         if not override then return false end
         running.tween:Cancel()
     end
-    local function enum_of(e, v, default)
-        if typeof(v) == "EnumItem" then return v end
-        if type(v) == "string" then return Enum[e][v] end
-        return default
-    end
-    local info = TweenInfo.new(tonumber(t) or 1, enum_of("EasingStyle", style, Enum.EasingStyle.Quad),
-        enum_of("EasingDirection", dir, Enum.EasingDirection.Out))
+    local info = TweenInfo.new(dur, style_item, dir_item)
     local tw = game:GetService("TweenService"):Create(obj, info, goals)
     local rec = { tween = tw, done = false }
     gui_tweens[obj] = rec
@@ -426,15 +452,15 @@ local function gui_tween(obj, goals, dir, style, t, override, cb)
     return true
 end
 function M.TweenPosition(self, pos, dir, style, t, override, cb)
-    return gui_tween(self, { Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenPosition", { Position = pos }, dir, style, t, override, cb)
 end
 M.TweenPositionInternal = M.TweenPosition
 function M.TweenSize(self, size, dir, style, t, override, cb)
-    return gui_tween(self, { Size = size }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSize", { Size = size }, dir, style, t, override, cb)
 end
 M.TweenSizeInternal = M.TweenSize
 function M.TweenSizeAndPosition(self, size, pos, dir, style, t, override, cb)
-    return gui_tween(self, { Size = size, Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSizeAndPosition", { Size = size, Position = pos }, dir, style, t, override, cb)
 end
 M.TweenSizeAndPositionInternal = M.TweenSizeAndPosition
 

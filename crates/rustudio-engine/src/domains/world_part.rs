@@ -1793,7 +1793,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
             info.push((em, pm, x, wc));
         }
         let com = if m > 0.0 {
-            root_pos + rel / m
+            root_pos + rel * (1.0 / m)
         } else {
             xf(d, r, "CFrame").map(|x| x.pos).unwrap_or(Vec3::ZERO)
         };
@@ -1819,8 +1819,8 @@ pub fn assembly_com_offset(d: &Document, r: Ref) -> Vec3 {
         let parts = g.assembly(r);
         let root_ref = g.root(d, r);
         let root_pos = xf(d, root_ref, "CFrame").map(|x| x.pos).unwrap_or(Vec3::ZERO);
-        let mut m = 0.0f64;
-        let mut rel = glam::DVec3::ZERO;
+        let mut m = 0.0f32;
+        let mut rel = Vec3::ZERO;
         let mut masses = g.masses.borrow_mut();
         for p in &parts {
             let pm = match masses.get(p) {
@@ -1839,15 +1839,15 @@ pub fn assembly_com_offset(d: &Document, r: Ref) -> Vec3 {
             let em = if boolp(d, *p, "Massless", false) && g.root(d, *p) != *p && !anchored(d, *p) {
                 0.0
             } else {
-                pm.mass as f64
+                pm.mass
             };
             let x = xf(d, *p, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
             let wc = x.apply(pm.com);
             m += em;
-            rel += glam::DVec3::from(wc - root_pos) * em;
+            rel += (wc - root_pos) * em;
         }
         if m > 0.0 {
-            (rel / m).as_vec3()
+            rel * (1.0 / m)
         } else {
             Vec3::ZERO
         }
@@ -2622,18 +2622,25 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         // The simulation takes the new spin; the property is stored as
         // well (falls through: an anchored part's spin moves what touches it).
-        _ if doc::is_a(class, "BasePart") && matches!(key, "AssemblyLinearVelocity" | "Velocity") => {
+        _ if doc::is_a(class, "BasePart") && class != "Terrain" && matches!(key, "AssemblyLinearVelocity" | "Velocity") => {
             let Some(v) = ud::<LVector3>(value) else {
                 return Ok(false);
             };
-            let (root, at_root, v_com) = {
+            // Adapted from `roblox-engine-emulator` (`src/world/gravity.rs::assign` / `write_motion`):
+            // AssemblyLinearVelocity sets CoM velocity keeping spin; Velocity sets root velocity keeping spin.
+            let (root, parts, at_root, spin, v_com, root_pos) = {
                 let mut w = world(lua)?;
-                let (root, at_root, v_com) = {
+                let (root, parts, at_root, spin, v_com, root_pos) = {
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
-                    let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                    let spin = v3p(d, root, "RotVelocity")
+                    let (root, parts) = if in_world {
+                        with_graph(d, |g| (g.root(d, r), g.assembly(r)))
+                    } else {
+                        (r, vec![r])
+                    };
+                    let spin = v3p(d, r, "AssemblyAngularVelocity")
                         .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                        .or_else(|| v3p(d, root, "RotVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && spin != Vec3::ZERO {
                         assembly_com_offset(d, r)
@@ -2642,38 +2649,63 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     };
                     let at_root = if key == "Velocity" { v.0 } else { v.0 - spin.cross(offset) };
                     let v_com = at_root + spin.cross(offset);
-                    (root, at_root, v_com)
+                    let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    (root, parts, at_root, spin, v_com, root_pos)
                 };
                 w.velocities.insert(root, v_com);
                 if root != r {
                     w.velocities.insert(r, v_com);
                 }
                 w.velocity_requests.push((root, v_com));
-                (root, at_root, v_com)
+                (root, parts, at_root, spin, v_com, root_pos)
             };
-            let dv_root = Variant::Vector3(rbx_dom_weak::types::Vector3::new(at_root.x, at_root.y, at_root.z));
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
-            store_prop(lua, root, "Velocity", dv_root)?;
-            store_prop(lua, root, "AssemblyLinearVelocity", dv_com.clone())?;
-            if root != r {
-                store_prop(lua, r, "AssemblyLinearVelocity", dv_com)?;
+            let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(spin.x, spin.y, spin.z));
+            for &p in &parts {
+                let own = if p == root || spin == Vec3::ZERO {
+                    at_root
+                } else {
+                    let pos = world(lua)?.d().prop(p, "CFrame").and_then(|v| match v {
+                        Variant::CFrame(c) => Some(Vec3::new(c.position.x, c.position.y, c.position.z)),
+                        _ => None,
+                    }).unwrap_or(root_pos);
+                    at_root + spin.cross(pos - root_pos)
+                };
+                let dv_own = Variant::Vector3(rbx_dom_weak::types::Vector3::new(own.x, own.y, own.z));
+                if p == root || p == r {
+                    store_prop(lua, p, "Velocity", dv_own)?;
+                    store_prop(lua, p, "AssemblyLinearVelocity", dv_com.clone())?;
+                } else {
+                    let mut w = world(lua)?;
+                    if let Some(i) = w.dm().dom.get_by_ref_mut(p) {
+                        i.properties.insert(rbx_dom_weak::ustr("Velocity"), dv_own);
+                        i.properties.insert(rbx_dom_weak::ustr("AssemblyLinearVelocity"), dv_com.clone());
+                        i.properties.insert(rbx_dom_weak::ustr("AssemblyAngularVelocity"), dv_spin.clone());
+                        i.properties.insert(rbx_dom_weak::ustr("RotVelocity"), dv_spin.clone());
+                    }
+                }
             }
             Ok(true)
         }
-        _ if doc::is_a(class, "BasePart") && matches!(key, "AssemblyAngularVelocity" | "RotVelocity") => {
+        _ if doc::is_a(class, "BasePart") && class != "Terrain" && matches!(key, "AssemblyAngularVelocity" | "RotVelocity") => {
             let Some(v) = ud::<LVector3>(value) else {
                 return Ok(false);
             };
-            let (id, root, at_root, v_com) = {
+            let (id, root, parts, at_root, v_com, root_pos) = {
                 let mut w = world(lua)?;
-                let (id, root, at_root, v_com) = {
+                let (id, root, parts, at_root, v_com, root_pos) = {
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
-                    let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                    let (root, parts) = if in_world {
+                        with_graph(d, |g| (g.root(d, r), g.assembly(r)))
+                    } else {
+                        (r, vec![r])
+                    };
                     let prev_root_v = v3p(d, root, "Velocity")
                         .or_else(|| w.velocities.get(&root).copied())
                         .unwrap_or(Vec3::ZERO);
-                    let prev_spin = v3p(d, root, "RotVelocity")
+                    let prev_spin = v3p(d, r, "RotVelocity")
+                        .or_else(|| v3p(d, root, "RotVelocity"))
                         .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && (prev_spin != Vec3::ZERO || v.0 != Vec3::ZERO) {
@@ -2687,22 +2719,41 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                         prev_root_v + (prev_spin - v.0).cross(offset)
                     };
                     let v_com = at_root + v.0.cross(offset);
-                    (d.id, root, at_root, v_com)
+                    let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    (d.id, root, parts, at_root, v_com, root_pos)
                 };
                 w.velocities.insert(root, v_com);
                 w.velocity_requests.push((root, v_com));
-                (id, root, at_root, v_com)
+                (id, root, parts, at_root, v_com, root_pos)
             };
             rustudio_physics::physics::live::queue_spin_set(id, root, v.0);
             let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.0.x, v.0.y, v.0.z));
-            let dv_root = Variant::Vector3(rbx_dom_weak::types::Vector3::new(at_root.x, at_root.y, at_root.z));
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
-            store_prop(lua, root, "Velocity", dv_root)?;
-            store_prop(lua, root, "AssemblyLinearVelocity", dv_com)?;
-            store_prop(lua, root, "RotVelocity", dv_spin.clone())?;
-            store_prop(lua, root, "AssemblyAngularVelocity", dv_spin.clone())?;
-            if root != r {
-                store_prop(lua, r, "AssemblyAngularVelocity", dv_spin)?;
+            for &p in &parts {
+                let own = if p == root || v.0 == Vec3::ZERO {
+                    at_root
+                } else {
+                    let pos = world(lua)?.d().prop(p, "CFrame").and_then(|val| match val {
+                        Variant::CFrame(c) => Some(Vec3::new(c.position.x, c.position.y, c.position.z)),
+                        _ => None,
+                    }).unwrap_or(root_pos);
+                    at_root + v.0.cross(pos - root_pos)
+                };
+                let dv_own = Variant::Vector3(rbx_dom_weak::types::Vector3::new(own.x, own.y, own.z));
+                if p == root || p == r {
+                    store_prop(lua, p, "Velocity", dv_own)?;
+                    store_prop(lua, p, "AssemblyLinearVelocity", dv_com.clone())?;
+                    store_prop(lua, p, "RotVelocity", dv_spin.clone())?;
+                    store_prop(lua, p, "AssemblyAngularVelocity", dv_spin.clone())?;
+                } else {
+                    let mut w = world(lua)?;
+                    if let Some(i) = w.dm().dom.get_by_ref_mut(p) {
+                        i.properties.insert(rbx_dom_weak::ustr("Velocity"), dv_own);
+                        i.properties.insert(rbx_dom_weak::ustr("AssemblyLinearVelocity"), dv_com.clone());
+                        i.properties.insert(rbx_dom_weak::ustr("RotVelocity"), dv_spin.clone());
+                        i.properties.insert(rbx_dom_weak::ustr("AssemblyAngularVelocity"), dv_spin.clone());
+                    }
+                }
             }
             Ok(true)
         }

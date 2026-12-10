@@ -1137,21 +1137,26 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 _ => Value::Number(0.0),
             })
         }),
-        ("Player", "AgeChecked") => stored_or(lua, r, key, Some("AgeCheckStatus"), || enum_val(lua, "AgeCheckStatus", "Unchecked")),
-        ("Player", "FrustumStreaming") => stored_or(lua, r, key, Some("FrustumStreamingMode"), || enum_val(lua, "FrustumStreamingMode", "Default")),
-        ("Player", "DeviceTrustLevel") => {
-            // Hidden; Studio's own build doesn't even list it. The first
-            // (unknown) level.
-            // Without the enum (an older Studio, like the one measured) the
-            // member doesn't exist there either: Studio's error.
-            let v: Value = lua
-                .load("local ok, e = pcall(function() return Enum.PlayerDeviceTrustLevel end) return ok and e and e:GetEnumItems()[1] or nil")
-                .eval()?;
-            if v.is_nil() {
-                let full = world(lua)?.full_name(r);
-                return Err(rt_err(format!("DeviceTrustLevel is not a valid member of Player \"{full}\"")));
-            }
-            Ok(Some(v))
+        ("Player", "AgeChecked" | "ageChecked") => stored_or(lua, r, "AgeChecked", Some("AgeCheckStatus"), || enum_val(lua, "AgeCheckStatus", "Unchecked")),
+        ("Player", "FrustumStreaming" | "frustumStreaming") => stored_or(lua, r, "FrustumStreaming", Some("FrustumStreamingMode"), || enum_val(lua, "FrustumStreamingMode", "Default")),
+        ("Player", "DeviceTrustLevel" | "deviceTrustLevel") => Ok(Some(enum_val(lua, "PlayerDeviceTrustLevel", "Pending")?)),
+        ("Player", "HasRobloxSubscription" | "hasRobloxSubscription") => stored_or(lua, r, "HasRobloxSubscription", None, || Ok(Value::Boolean(false))),
+        ("Player", "User" | "user") => {
+            let (game_id, uid, is_server) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let gid = match d.prop(d.dom.root_ref(), "GameId") {
+                    Some(Variant::Int64(n)) => n,
+                    Some(Variant::Int32(n)) => n as i64,
+                    _ => 0,
+                };
+                let uid = match d.prop(r, "UserId") {
+                    Some(Variant::Int64(n)) => n,
+                    _ => 0,
+                };
+                (gid, uid, w.side == Side::Server)
+            };
+            Ok(Some(crate::runtime::domains::web_social::user::player_user(lua, game_id, uid, is_server)?))
         }
         ("Player", "ChatAvailabilityStatus") => stored_or(lua, r, key, None, || Ok(Value::String(lua.create_string("AllUsers")?))),
         ("Player", "ChatMode") => stored_or(lua, r, key, Some("ChatMode"), || enum_val(lua, "ChatMode", "TextAndMenu")),
@@ -1350,6 +1355,15 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         | ("ChatWindowConfiguration", "AbsolutePosition" | "AbsoluteSize")
         | ("ChannelTabsConfiguration", "AbsolutePosition" | "AbsoluteSize") => {
             Err(rt_err(format!("Unable to assign property {key}. Property is read only")))
+        }
+        ("Player", "DeviceTrustLevel") => {
+            let _ = lua_to_variant("DeviceTrustLevel", value, rbx_dom_weak::types::VariantType::Enum, Some("PlayerDeviceTrustLevel"), None)?;
+            Err(rt_err("Unable to assign property DeviceTrustLevel. Property is read only"))
+        }
+        ("Player", "FrustumStreaming") => {
+            let v = lua_to_variant("FrustumStreaming", value, rbx_dom_weak::types::VariantType::Enum, Some("FrustumStreamingMode"), None)?;
+            store_prop(lua, r, "FrustumStreaming", v)?;
+            Ok(true)
         }
         ("BubbleChatConfiguration", "Font") => {
             // Sync legacy Enum.Font writes to FontFace as Studio does.

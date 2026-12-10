@@ -873,7 +873,7 @@ mod tests {
         for _ in 0..60 {
             rt.step(1.0 / 60.0);
         }
-        rt.leave().output.iter().map(|(_, t)| t.split("  —").next().unwrap_or("").to_string()).collect()
+        rt.leave().output.iter().map(|(_, t)| t.lines().next().unwrap_or("").split("  —").next().unwrap_or("").to_string()).collect()
     }
 
     fn expect(out: &[String], wants: &[&str]) {

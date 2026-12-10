@@ -1712,17 +1712,40 @@ fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
 }
 
 fn sync_wire_rewired(lua: &Lua, wire: Ref, _old_conn: bool) -> mlua::Result<()> {
-    let now = connected_now(lua, wire)?;
-    let (new_ends, wire_in, nil_end) = {
+    let (now, new_ends, on_src, on_tgt, wire_in, nil_end) = {
         let w = world(lua)?;
         let d = w.d();
         let (s, sn, t, tn) = wire_ends(d, wire);
+        let wire_in = in_dm(d, wire);
+        let valid = media(lua)?.wires.get(&wire).is_some_and(|r| r.valid);
+        let check_end = |inst: Option<Ref>, pin: &str, is_source: bool| -> (bool, bool) {
+            let Some(r) = inst else { return (false, true) };
+            let cls = class_of(d, r);
+            if !WIRABLE.contains(&cls.as_str()) {
+                return (false, false);
+            }
+            let (ins, outs) = pins(&cls);
+            let list = if is_source { outs } else { ins };
+            if list.contains(&pin) { (in_dm(d, r), true) } else { (false, false) }
+        };
+        let (s_in, s_ok) = check_end(s, &sn, true);
+        let (t_in, t_ok) = check_end(t, &tn, false);
+        let (on_s, on_t) = match (s, t) {
+            (Some(_), Some(_)) => if valid && wire_in { (s_in, t_in) } else { (false, false) },
+            _ => {
+                let ok = wire_in && s_ok && t_ok;
+                (ok && s_in, ok && t_in)
+            }
+        };
+        let now = valid && on_s && on_t;
         let ends = if now { s.zip(t).map(|(s, t)| (s, sn, t, tn)) } else { None };
-        (ends, in_dm(d, wire), s.is_none() || t.is_none())
+        (now, ends, on_s, on_t, wire_in, s.is_none() || t.is_none())
     };
     let (prev_conn, prev_ends) = {
         let mut m = media(lua)?;
         let rec = m.wires.entry(wire).or_default();
+        rec.on_source = on_src;
+        rec.on_target = on_tgt;
         (rec.connected, rec.ends.clone())
     };
     {
