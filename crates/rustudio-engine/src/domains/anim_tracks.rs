@@ -238,6 +238,7 @@ fn tracks(lua: &Lua) -> mlua::AppDataRefMut<'_, Tracks> {
 /// the main WeakDom or allocates Lua tables for `__rs_kfs_parts` + `convert`.
 struct ParsedKfs {
     keys: KeyframeJoints,
+    facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
     frames: Vec<Frame>,
     length: f64,
     looped: bool,
@@ -287,12 +288,36 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         parent_name: Ustr,
         t: f64,
         out: &mut KeyframeJoints,
+        facs: &mut rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
         enum_name: &dyn Fn(Option<Variant>, &str, &str) -> String,
         num: &dyn Fn(Option<Variant>, f64) -> f64,
     ) {
         let Some(i) = d.dom.get_by_ref(parent) else { return };
         for &c in i.children() {
             let Some(ci) = d.dom.get_by_ref(c) else { continue };
+            if doc::is_a(&ci.class, "NumberPose") {
+                if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                    let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
+                    let mode = match style.as_str() {
+                        "Constant" => 0,
+                        "Cubic" | "CubicV2" => 2,
+                        _ => 1,
+                    };
+                    facs.entry(ustr(&ci.name)).or_default().push(FloatKey {
+                        t,
+                        mode,
+                        v: num(d.prop(c, "Value"), 0.0),
+                        left: 0.0,
+                        right: 0.0,
+                    });
+                }
+                walk(d, c, parent_name, t, out, facs, enum_name, num);
+                continue;
+            }
+            if ci.class == "Folder" {
+                walk(d, c, parent_name, t, out, facs, enum_name, num);
+                continue;
+            }
             if !doc::is_a(&ci.class, "Pose") {
                 continue;
             }
@@ -310,10 +335,11 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
                     dir: enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In").into(),
                 });
             }
-            walk(d, c, cname, t, out, enum_name, num);
+            walk(d, c, cname, t, out, facs, enum_name, num);
         }
     }
     let mut keys = KeyframeJoints::default();
+    let mut facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>> = rustc_hash::FxHashMap::default();
     let mut frames = Vec::new();
     let mut length = 0.0f64;
     let empty = ustr("");
@@ -331,7 +357,7 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
             if t > length {
                 length = t;
             }
-            walk(d, k, empty, t, &mut keys, &enum_name, &num);
+            walk(d, k, empty, t, &mut keys, &mut facs, &enum_name, &num);
             let markers = kk
                 .children()
                 .iter()
@@ -351,6 +377,9 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
     for list in keys.values_mut() {
         list.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
+    for list in facs.values_mut() {
+        list.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
     frames.sort_by(|a, b| a.t.total_cmp(&b.t));
     let looped = matches!(d.prop(kfs, "Loop"), Some(Variant::Bool(true)));
     let priority = match d.prop(kfs, "Priority") {
@@ -358,7 +387,7 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         _ => None,
     };
     let rig = rig_ref.and_then(|r| super::anim_retarget::clip_rig(d, r));
-    ParsedKfs { keys, frames, length, looped, priority, rig }
+    ParsedKfs { keys, facs, frames, length, looped, priority, rig }
 }
 
 fn decode_and_parse_clip(bytes: &[u8]) -> Option<DecodedClip> {
@@ -386,7 +415,7 @@ fn seq_from_parsed(lua: &Lua, p: ParsedKfs) -> mlua::Result<Seq> {
     Ok(Seq {
         keys: p.keys,
         curves: Default::default(),
-        facs: Default::default(),
+        facs: p.facs,
         frames: p.frames,
         length: p.length,
         looped: p.looped,
@@ -547,6 +576,7 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
     };
 
     let mut keys = KeyframeJoints::default();
+    let mut facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>> = Default::default();
     let mut frames = Vec::new();
     let mut length = 0.0f64;
 
@@ -556,32 +586,53 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
         parent_name: Ustr,
         t: f64,
         keys: &mut KeyframeJoints,
+        facs: &mut rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
         enum_name: &dyn Fn(Option<Variant>, &str, &str) -> Ustr,
         num: &dyn Fn(Option<Variant>, f64) -> f64,
     ) {
         let Some(i) = d.dom.get_by_ref(parent) else { return };
         for &c in i.children() {
             let Some(ci) = d.dom.get_by_ref(c) else { continue };
-            if !rustudio_core::doc::is_a(&ci.class, "Pose") {
+            let cname = ustr(&ci.name);
+            if rustudio_core::doc::is_a(&ci.class, "NumberPose") {
+                if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                    let val = num(d.prop(c, "Value"), 0.0);
+                    let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
+                    let mode = match style.as_str() {
+                        "Constant" => 0,
+                        "Cubic" | "CubicV2" => 2,
+                        _ => 1,
+                    };
+                    facs.entry(cname).or_default().push(FloatKey {
+                        t,
+                        mode,
+                        v: val,
+                        left: 0.0,
+                        right: 0.0,
+                    });
+                }
                 continue;
             }
-            let cname = ustr(&ci.name);
-            if num(d.prop(c, "Weight"), 1.0) > 0.0 {
-                let cf = match d.prop(c, "CFrame") {
-                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-                    _ => super::anim_ik::ident(),
-                };
-                let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
-                let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
-                keys.entry((parent_name, cname)).or_default().push(Key {
-                    t,
-                    cf,
-                    rotation: Quat::from_mat3(&cf.rot),
-                    style,
-                    dir,
-                });
+            if rustudio_core::doc::is_a(&ci.class, "Pose") {
+                if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                    let cf = match d.prop(c, "CFrame") {
+                        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                        _ => super::anim_ik::ident(),
+                    };
+                    let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
+                    let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
+                    keys.entry((parent_name, cname)).or_default().push(Key {
+                        t,
+                        cf,
+                        rotation: Quat::from_mat3(&cf.rot),
+                        style,
+                        dir,
+                    });
+                }
+                walk_poses(d, c, cname, t, keys, facs, enum_name, num);
+            } else if ci.class == "Folder" {
+                walk_poses(d, c, cname, t, keys, facs, enum_name, num);
             }
-            walk_poses(d, c, cname, t, keys, enum_name, num);
         }
     }
 
@@ -592,7 +643,7 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
                 continue;
             }
             let t = num(tmp.prop(k, "Time"), 0.0);
-            walk_poses(&tmp, k, ustr(""), t, &mut keys, &enum_name, &num);
+            walk_poses(&tmp, k, ustr(""), t, &mut keys, &mut facs, &enum_name, &num);
             let markers = kk
                 .children()
                 .iter()
@@ -613,8 +664,10 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
     for list in keys.values_mut() {
         list.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
+    for list in facs.values_mut() {
+        list.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
     frames.sort_by(|a, b| a.t.total_cmp(&b.t));
-
     let looped = matches!(tmp.prop(kfs, "Loop"), Some(Variant::Bool(true)));
     let prio_item = match tmp.prop(kfs, "Priority") {
         Some(Variant::Enum(x)) => crate::ltypes::LEnumItem::from_value("AnimationPriority", x.to_u32()),
@@ -639,7 +692,7 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
     let s = Rc::new(Seq {
         keys,
         curves: rustc_hash::FxHashMap::default(),
-        facs: rustc_hash::FxHashMap::default(),
+        facs,
         frames,
         length,
         looped,

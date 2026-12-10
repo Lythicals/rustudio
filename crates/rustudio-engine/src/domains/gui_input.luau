@@ -76,7 +76,7 @@ end
 -------------------------------------------------------- descendant tracking
 -- Instances this domain keeps up with (StyleLinks, input contexts, prompts,
 -- haptic effects), found once and then through DescendantAdded.
-local tracked = { StyleLink = {}, InputContext = {}, ProximityPrompt = {}, HapticEffect = {}, Adorn = {} }
+local tracked = { StyleLink = {}, StyleQuery = {}, StyleRule = {}, InputContext = {}, ProximityPrompt = {}, HapticEffect = {}, Adorn = {} }
 local tracking = false
 local styles_dirty = true
 local sheets_dirty = true
@@ -95,7 +95,7 @@ local function track(i)
         end
     elseif set_ then
         set_[i] = true
-        if class == "StyleLink" then styles_dirty = true links_dirty = true end
+        if class == "StyleLink" or class == "StyleQuery" or class == "StyleRule" then styles_dirty = true links_dirty = true end
     end
     if i:IsA("HandleAdornment") or i:IsA("HandlesBase") then tracked.Adorn[i] = true end
 end
@@ -103,8 +103,8 @@ local function start_tracking()
     if tracking then return end
     tracking = true
     local classes = G.is_edit()
-        and { "StyleLink", "HandleAdornment", "HandlesBase" }
-        or { "StyleLink", "InputContext", "ProximityPrompt", "HapticEffect", "HandleAdornment", "HandlesBase" }
+        and { "StyleLink", "StyleQuery", "StyleRule", "HandleAdornment", "HandlesBase" }
+        or { "StyleLink", "StyleQuery", "StyleRule", "InputContext", "ProximityPrompt", "HapticEffect", "HandleAdornment", "HandlesBase" }
     for _, d in G.find_classes(classes) do track(d) end
     -- Natively filtered DescendantAdded / Removing: no Lua call per instance.
     local added, removing = G.class_signals(classes)
@@ -114,7 +114,7 @@ local function start_tracking()
         local set_ = tracked[cn]
         if set_ then
             set_[i] = nil
-            if cn == "StyleLink" then styles_dirty = true links_dirty = true end
+            if cn == "StyleLink" or cn == "StyleQuery" or cn == "StyleRule" then styles_dirty = true links_dirty = true end
         end
         tracked.Adorn[i] = nil
     end)
@@ -1980,21 +1980,45 @@ local function copy(t)
     for k, v in t do o[k] = v end
     return o
 end
-methods["StyleRule.GetProperties"] = function(r) return copy(props_of(r)) end
-methods["StyleRule.GetProperty"] = function(r, name) return props_of(r)[tostring(name)] end
-methods["StyleRule.SetProperty"] = function(r, name, v)
-    if type(name) ~= "string" then error("Unable to cast value to std::string", 0) end
-    props_of(r)[name] = v
-    props_gen += 1
-    styles_dirty = true
-end
-methods["StyleRule.SetProperties"] = function(r, t)
-    if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
-    local p = {}
-    for k, v in t do p[tostring(k)] = v end
-    rule_props[r] = p
-    props_gen += 1
-    styles_dirty = true
+do
+    local function check_style_value(v)
+        if v == nil then return true end
+        local t = type(v)
+        if t == "function" then
+            log("warn", "Type `Function` is not supported as a StyleRule property value")
+            return false
+        elseif t == "thread" then
+            log("warn", "Type `thread` is not supported as a StyleRule property value")
+            return false
+        elseif t == "table" then
+            local kind = (#v > 0 or next(v) == nil) and "Array" or "Dictionary"
+            log("warn", "Type `" .. kind .. "` is not supported as a StyleRule property value")
+            return false
+        elseif typeof(v) == "Instance" then
+            log("warn", "Type `Instance` is not supported as a StyleRule property value")
+            return false
+        end
+        return true
+    end
+    methods["StyleRule.GetProperties"] = function(r) return copy(props_of(r)) end
+    methods["StyleRule.GetProperty"] = function(r, name) return props_of(r)[tostring(name)] end
+    methods["StyleRule.SetProperty"] = function(r, name, v)
+        if type(name) ~= "string" then error("Unable to cast value to std::string", 0) end
+        if not check_style_value(v) then return end
+        props_of(r)[name] = v
+        props_gen += 1
+        styles_dirty = true
+    end
+    methods["StyleRule.SetProperties"] = function(r, t)
+        if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
+        local p = {}
+        for k, v in t do
+            if check_style_value(v) then p[tostring(k)] = v end
+        end
+        rule_props[r] = p
+        props_gen += 1
+        styles_dirty = true
+    end
 end
 local function trans_of(r)
     local t = rule_trans[r]
@@ -2024,7 +2048,14 @@ methods["StyleRule.SetPropertyTransitions"] = function(r, t)
     rule_trans[r] = o
     props_gen += 1
 end
-get["StyleRule.SelectorError"] = function() return "" end
+local rule_sel_err_cache = setmetatable({}, { __mode = "k" })
+get["StyleRule.SelectorError"] = function(r)
+    local cached = rule_sel_err_cache[r]
+    if cached ~= nil then
+        return cached
+    end
+    return ""
+end
 
 local function rules_of(base)
     local list, idx = {}, {}
@@ -2110,72 +2141,35 @@ end
 -- AspectRatioRange).
 local function query_active(q, screen)
     if not screen then return false end
-    local any = false
     for k, v in conds_of(q) do
-        any = true
         if k == "MinSize" and typeof(v) == "Vector2" then
             if screen.X < v.X or screen.Y < v.Y then return false end
         elseif k == "MaxSize" and typeof(v) == "Vector2" then
-            if screen.X > v.X or screen.Y > v.Y then return false end
+            if screen.X >= v.X or screen.Y >= v.Y then return false end
         elseif k == "AspectRatioRange" and typeof(v) == "NumberRange" then
-            local ar = screen.X / math.max(screen.Y, 1)
-            if ar < v.Min or ar > v.Max then return false end
-        elseif k == "ReducedMotionEnabled" then
+            local ar = screen.X / screen.Y
+            if ar == ar then
+                if ar < v.Min or ar >= v.Max then return false end
+            end
+        elseif k == "ReducedMotionEnabled" and type(v) == "boolean" then
             if v ~= (get["GuiService.ReducedMotionEnabled"]() == true) then return false end
-        elseif k == "PreferredInput" then
+        elseif k == "PreferredInput" and typeof(v) == "EnumItem" and v.EnumType == Enum.PreferredInput then
             if v ~= svc("UserInputService").PreferredInput then return false end
-        elseif k == "PreferredTextSize" then
+        elseif k == "PreferredTextSize" and typeof(v) == "EnumItem" and v.EnumType == Enum.PreferredTextSize then
             if v ~= get["GuiService.PreferredTextSize"]() then return false end
-        elseif k == "ViewportDisplaySize" then
+        elseif k == "ViewportDisplaySize" and typeof(v) == "EnumItem" and v.EnumType == Enum.DisplaySize then
             if v ~= get["GuiService.ViewportDisplaySize"]() then return false end
         end
     end
-    return any
+    return true
 end
--- A query is active against its GuiBase2d parent's size; anywhere else it is never active.
+-- A query is active against its GuiBase2d parent's size while inside the DataModel.
 get["StyleQuery.IsActive"] = function(q)
     local parent = q.Parent
-    if not parent or not parent:IsA("GuiBase2d") or not G.is_client() then return false end
+    if not parent or not parent:IsA("GuiBase2d") or not q:IsDescendantOf(game) then return false end
     return query_active(q, parent.AbsoluteSize)
 end
 
--- Selectors: "A, B" lists of compounds joined by descendant (space) or
--- child (">") steps; a compound is ClassName, .tag, #Name and :state
--- (GuiState: hover, press, focus, nonInteractable), in any combination.
-local selector_cache = {}
-local function parse_selector(s)
-    if selector_cache[s] then return selector_cache[s] end
-    local alts = {}
-    for alt in string.gmatch(s, "[^,]+") do
-        local steps = {}
-        local rel = "desc"
-        alt = alt:gsub("::", " :: "):gsub(">", " > ")
-        for tok in string.gmatch(alt, "%S+") do
-            if tok == ">" then
-                rel = "child"
-            elseif tok == "::" then
-                rel = "pseudo"
-            elseif tok == "&" then
-                rel = "self"
-            else
-                local c = { rel = rel, tags = {}, states = {} }
-                local rest = tok
-                if rest:sub(1, 1) == "&" then c.rel = "self" rest = rest:sub(2) end
-                c.class = rest:match("^([%a_][%w_]*)")
-                for kind, name in string.gmatch(rest, "([%.#:])([%w_%-]+)") do
-                    if kind == "." then table.insert(c.tags, name)
-                    elseif kind == "#" then c.name = name
-                    else table.insert(c.states, name:lower()) end
-                end
-                table.insert(steps, c)
-                rel = "desc"
-            end
-        end
-        if #steps > 0 then table.insert(alts, steps) end
-    end
-    selector_cache[s] = alts
-    return alts
-end
 local NO_TOKEN = {}
 local styled = {} -- inst → { prop → original value }
 local style_targets = {} -- inst → { prop → value } last applied
@@ -2304,27 +2298,79 @@ local function same_list(a, b)
     end
     return true
 end
-local function get_or_make_pseudo(parent, cls)
+local function get_or_make_pseudo(parent, key)
     local map = pseudo_kids[parent]
-    local pk = map and map[cls]
+    local pk = map and map[key]
+    local cls, pname = string.match(key, "^([^#]+)#(.+)$")
+    if not cls then cls = key end
     if pk then
+        if pname then return pk end
         local ok_p, pp = pcall(get_parent, pk)
         if ok_p and pp == parent then return pk end
-        map[cls] = nil
+        map[key] = nil
     end
-    local existing = parent:FindFirstChildOfClass(cls)
-    if existing then return existing end
+    if not pname then
+        local existing = parent:FindFirstChildOfClass(cls)
+        if existing then return existing end
+    end
     local ok_n, inst = pcall(Instance.new, cls)
     if not ok_n or not inst then return nil end
     pcall(function()
-        inst.Name = "__rs_pseudo_" .. cls
+        inst.Name = pname or ("__rs_pseudo_" .. cls)
         inst.Archivable = false
-        inst.Parent = parent
+        if not pname then
+            inst.Parent = parent
+        end
     end)
     pseudo_kids[parent] = pseudo_kids[parent] or {}
-    pseudo_kids[parent][cls] = inst
-    pseudo_owner[inst] = { parent, cls }
+    pseudo_kids[parent][key] = inst
+    pseudo_owner[inst] = { parent, key }
     return inst
+end
+local function inst_has_active_styles(inst)
+    if styled[inst] or pseudo_kids[inst] then return true end
+    if active_links then
+        for _, al in active_links do
+            if inst == al.root or inst:IsDescendantOf(al.root) then return true end
+        end
+    end
+    return false
+end
+__rs_get_styled = function(self, prop, selector)
+    if type(prop) ~= "string" then error("Argument 1 missing or nil", 0) end
+    if selector ~= nil then
+        if type(selector) ~= "string" then selector = tostring(selector) end
+        local kind, cls, pname, err = G.style_pseudo_target(self, inst_has_active_styles(self), selector)
+        if err then error(err, 0) end
+        if kind == "pseudo" then
+            local key = pname and (cls .. "#" .. pname) or cls
+            local map = pseudo_kids[self]
+            local pk = map and map[key]
+            if not pk then
+                error("GetStyled: Selector segment '" .. key .. "' not found (pseudo-instance does not exist)", 0)
+            end
+            if prop == "Name" or prop == "Parent" or prop == "ClassName" then
+                error("GetStyled(): Property " .. prop .. " does not support styling", 0)
+            end
+            if not G.style_member_kind(cls, prop) then
+                error("GetStyled: Property '" .. prop .. "' not found on class '" .. cls .. "'", 0)
+            end
+            return pk[prop]
+        end
+    end
+    local ok, val = pcall(get_prop, self, prop)
+    if not ok then
+        local msg = tostring(val)
+        local m, cap = string.match(msg, "The current thread cannot read '([^']+)' %(lacking capability ([^)]+)%)")
+        if m and cap then
+            error("The current thread cannot call GetStyled() on '" .. m .. "' (lacking capability " .. cap .. ")", 0)
+        end
+        error(string.format("GetStyled(): No such property named `%s`", prop), 0)
+    end
+    if not G.style_member_kind(self.ClassName, prop) then
+        error(string.format("GetStyled(): No such property named `%s`", prop), 0)
+    end
+    return val
 end
 -- A link's want for one instance: the properties of the rules it matches
 -- (as a node and as a pseudo child), in sheet order (Priority, then
@@ -2353,7 +2399,10 @@ local function set_want(c, inst)
         if props and next(props) then
             local tr = rule_trans[r]
             local def_tr = tr and tr["*"]
+            local cls = inst.ClassName
             for k, v in props do
+                local tk = G.style_prop_target(cls, k)
+                if not tk then continue end
                 local val = v
                 if type(v) == "string" and string.sub(v, 1, 1) == "$" then
                     val = tok[v]
@@ -2366,8 +2415,8 @@ local function set_want(c, inst)
                 end
                 if val ~= nil then
                     if not t then t = {} end
-                    t[k] = val
-                    local tw = (tr and tr[k]) or def_tr
+                    t[tk] = val
+                    local tw = (tr and tr[k]) or (tr and tr[tk]) or def_tr
                     if tw then
                         if not ttr then ttr = {} end
                         ttr[k] = tw
@@ -2387,7 +2436,38 @@ local function drop_link(c, cand, released)
         for cls in map do table.insert(released, { host, cls }) end
     end
 end
+local query_active_prev = setmetatable({}, { __mode = "k" })
 function step_styles(style_rev, w, h, hover_sig)
+    -- Update SelectorError Changed signals for tracked StyleRules in the DataModel.
+    for r in tracked.StyleRule do
+        local err = G.style_selector_error(r)
+        local prev = rule_sel_err_cache[r]
+        if prev ~= nil and prev ~= err then
+            fire(r, "Changed", "SelectorError")
+            fire(r, "Changed:SelectorError")
+        end
+        rule_sel_err_cache[r] = err
+    end
+    -- Build active StyleQuery map (host GuiBase2d -> { [queryName] = true }) and fire IsActive Changed.
+    local active_queries = {}
+    for q in tracked.StyleQuery do
+        local act = get["StyleQuery.IsActive"](q)
+        local prev = query_active_prev[q]
+        if prev ~= nil and prev ~= act then
+            fire(q, "Changed", "IsActive")
+            fire(q, "Changed:IsActive")
+            styles_dirty = true
+        end
+        query_active_prev[q] = act
+        if act then
+            local p = q.Parent
+            if p then
+                local m = active_queries[p]
+                if not m then m = {} active_queries[p] = m end
+                m[q.Name] = true
+            end
+        end
+    end
     local links = tracked.StyleLink
     if next(links) == nil and next(styled) == nil then
         if next(watched_sheets) or next(match_cache) then
@@ -2488,10 +2568,8 @@ function step_styles(style_rev, w, h, hover_sig)
             e.sel = r.Selector or ""
             e.query = r:FindFirstAncestorWhichIsA("StyleQuery")
             e.priority = r.Priority
-            if e.parent == nil and e.sel ~= "" then
-                for _, alt in parse_selector(e.sel) do
-                    if alt[1].rel ~= "desc" then anchored = true end
-                end
+            if e.parent == nil and e.sel ~= "" and G.style_selector_anchored(e.sel) then
+                anchored = true
             end
         end
         for _, e in rules do
@@ -2601,7 +2679,7 @@ function step_styles(style_rev, w, h, hover_sig)
                     end
                 end
             end
-            local ch_i, ch_r, ph_h, ph_c, ph_r, nh = G.style_match_update(c.state, root, mm.specs, focused_list, tops)
+            local ch_i, ch_r, ph_h, ph_c, ph_r, nh = G.style_match_update(c.state, root, mm.specs, focused_list, tops, active_queries)
             c.need_hover = nh
             if nh then styles_need_hover = true end
             for i, inst in ch_i do
@@ -2705,6 +2783,7 @@ function step_styles(style_rev, w, h, hover_sig)
         local inst_dirty = pending_all or pending_dirty[inst] == true
         local inst_ov = style_overridden[inst]
         local inst_tr = merged_tr[inst]
+        local inst_styled_changed = false
         for k, val in props do
             if not inst_dirty then
                 if orig[k] ~= nil and last[k] == val then
@@ -2746,6 +2825,7 @@ function step_styles(style_rev, w, h, hover_sig)
             end
             if orig[k] and last[k] ~= val then
                 last[k] = val
+                inst_styled_changed = true
                 local tw = inst_tr and inst_tr[k]
                 if tw then
                     pcall(play_style_tween, inst, tw, k, val)
@@ -2754,6 +2834,9 @@ function step_styles(style_rev, w, h, hover_sig)
                 end
             end
         end
+        if inst_styled_changed then
+            fire(inst, "StyledPropertiesChanged")
+        end
     end
     end)
     G.profile_step(9, function()
@@ -2761,12 +2844,19 @@ function step_styles(style_rev, w, h, hover_sig)
         local orig = styled[inst]
         if not orig then continue end
         local props = merged[inst]
+        local restored = false
         for k, o in orig do
             if not props or props[k] == nil then
-                if inst.Parent then pcall(set_prop, inst, k, o[1]) end
+                if inst.Parent then
+                    pcall(set_prop, inst, k, o[1])
+                    restored = true
+                end
                 orig[k] = nil
                 if style_targets[inst] then style_targets[inst][k] = nil end
             end
+        end
+        if restored then
+            fire(inst, "StyledPropertiesChanged")
         end
         if next(orig) == nil then
             styled[inst] = nil
@@ -2817,7 +2907,7 @@ end
 -- built or changed this frame shows styled in the same frame (a list's new
 -- rows flashed in their class defaults for one frame otherwise).
 function M.restyle()
-    if not tracking or not G.is_client() then return end
+    if not tracking then return end
     local _, style_rev, vw, vh, hover_sig = G.style_state()
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
 end
@@ -4502,7 +4592,11 @@ local function step_all(dt)
         G.profile_step(1, prune)
     end
     G.profile_step(12, step_fx)
-    if not G.is_client() then return end
+    if not G.is_client() then
+        G.profile_step(14, start_tracking)
+        G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
+        return styles_dirty
+    end
     local edit = G.is_edit()
     if not edit then G.profile_step(13, step_inspect) end
     G.profile_step(14, start_tracking)

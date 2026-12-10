@@ -228,6 +228,9 @@ end
 -- No StyleSheet applies to the instance: its styled value is its own.
 function M.GetStyled(self, prop, selector)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
+	if __rs_get_styled then
+		return __rs_get_styled(self, prop, selector)
+	end
 	if rs.member(self.ClassName, prop) ~= "Property" then
 		fail(string.format("GetStyled(): No such property named `%s`", prop))
 	end
@@ -898,6 +901,208 @@ function M.tag_check(added, removed)
 	-- Studio keeps a tag once it has been used: removing it from its last
 	-- instance doesn't fire TagRemoved (checked in a Run test).
 	local _ = removed
+end
+
+-- CollectionService:CreateCollection / GetCollections / CollectionHandle
+-- (adapted from `roblox-engine-emulator` `src/lua/services.luau`).
+local col_handles = setmetatable({}, { __mode = "k" })
+local col_list = {}
+local col_next_id = 0
+local col_callbacks = { OnAdded = true, OnRemoved = true, OnChanged = true, OnItemAdded = true, OnItemRemoved = true }
+
+local function col_compute(entry)
+	local members = {}
+	local order = {}
+	local root = entry.root
+	local ctx = { root = root }
+	for _, d in root:GetDescendants() do
+		if q_any(d, entry.sels, root, ctx) then
+			members[d] = true
+			table.insert(order, d)
+		end
+	end
+	return members, order
+end
+
+local function col_refresh_one(entry)
+	if entry.dead then return end
+	if rs.is_destroyed(entry.root) then
+		entry.dead = true
+		entry.members = {}
+		entry.count = 0
+		return
+	end
+	local next_m, next_order = col_compute(entry)
+	local prev_m = entry.members
+	local added, removed = {}, {}
+	for _, inst in next_order do
+		if not prev_m[inst] then table.insert(added, inst) end
+	end
+	for inst in prev_m do
+		if not next_m[inst] then table.insert(removed, inst) end
+	end
+	entry.members = next_m
+	entry.count = #next_order
+	if #added > 0 or #removed > 0 then
+		local cbs = entry.cbs
+		if cbs.OnAdded then
+			for _, inst in added do task.spawn(cbs.OnAdded, inst) end
+		end
+		if cbs.OnItemAdded then
+			for _, inst in added do task.spawn(cbs.OnItemAdded, inst) end
+		end
+		if cbs.OnRemoved then
+			for _, inst in removed do task.spawn(cbs.OnRemoved, inst) end
+		end
+		if cbs.OnItemRemoved then
+			for _, inst in removed do task.spawn(cbs.OnItemRemoved, inst) end
+		end
+		if cbs.OnChanged then
+			task.spawn(cbs.OnChanged)
+		end
+	end
+end
+
+function M.collections_step()
+	local alive = 0
+	for id, entry in col_list do
+		if entry.dead then
+			col_list[id] = nil
+		else
+			col_refresh_one(entry)
+			if entry.dead then
+				col_list[id] = nil
+			else
+				alive += 1
+			end
+		end
+	end
+	if alive == 0 then
+		rs.mark_collections(false)
+	end
+end
+
+local function col_self(name, ...)
+	local h = (...)
+	local entry = col_handles[h]
+	if entry then return entry end
+	if select("#", ...) == 0 then
+		error("missing argument #1 to '" .. name .. "' (CollectionHandle expected)", 3)
+	end
+	error("invalid argument #1 to '" .. name .. "' (CollectionHandle expected, got " .. typeof(h) .. ")", 3)
+end
+
+local col_methods = {
+	GetCount = function(...)
+		local entry = col_self("GetCount", ...)
+		if entry.dead then fail("Collection does not exist") end
+		return entry.count
+	end,
+	Destroy = function(...)
+		local entry = col_self("Destroy", ...)
+		if entry.dead then fail("Collection does not exist") end
+		entry.dead = true
+		entry.members = {}
+		entry.count = 0
+		col_list[entry.id] = nil
+	end,
+}
+
+function M.CreateCollection(self, ...)
+	local nargs = select("#", ...)
+	local query, root = ...
+	if root == nil then
+		root = workspace
+	elseif typeof(root) ~= "Instance" then
+		fail("Unable to cast value to Object")
+	end
+	if nargs < 1 or query == nil then
+		fail("Argument 1 missing or nil")
+	end
+	local qstr
+	if type(query) == "string" then
+		qstr = query
+	elseif type(query) == "number" then
+		qstr = tostring(query)
+	elseif type(query) == "table" then
+		qstr = "*"
+	else
+		qstr = tostring(query)
+	end
+	local ok, sels = pcall(q_parse, qstr)
+	if not ok then
+		fail(sels)
+	end
+	col_next_id += 1
+	local id = col_next_id
+	local entry = {
+		id = id,
+		query = qstr,
+		root = root,
+		sels = sels,
+		members = {},
+		count = 0,
+		dead = false,
+		cbs = {},
+		handle = nil,
+	}
+	local members, order = col_compute(entry)
+	entry.members = members
+	entry.count = #order
+	local handle = newproxy(true)
+	local mt = getmetatable(handle)
+	mt.__type = "CollectionHandle"
+	mt.__tostring = function() return "Collection" end
+	mt.__metatable = "The metatable is locked"
+	mt.__index = function(_, key)
+		if type(key) ~= "string" then
+			error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
+		end
+		if key == "Query" then
+			if entry.dead then fail("Collection does not exist") end
+			return entry.query
+		elseif key == "Root" then
+			if entry.dead then fail("Collection does not exist") end
+			return entry.root
+		end
+		local m = col_methods[key]
+		if m == nil then
+			fail(key .. " is not a valid member of CollectionHandle")
+		end
+		return m
+	end
+	mt.__newindex = function(_, key, val)
+		if key == "Query" or key == "Root" then
+			fail("Collection." .. key .. " is read-only and cannot be written to")
+		elseif type(val) ~= "function" then
+			fail("Expected function, got " .. typeof(val))
+		elseif type(key) ~= "string" or string.sub(key, 1, 2) ~= "On" then
+			fail(tostring(key) .. " is not a valid signal name, must start with 'On'")
+		elseif not col_callbacks[key] then
+			fail(key .. " cannot be assigned to")
+		elseif entry.cbs[key] then
+			fail("Callback " .. key .. " already assigned")
+		end
+		if entry.dead then fail("Collection does not exist") end
+		entry.cbs[key] = val
+	end
+	entry.handle = handle
+	col_handles[handle] = entry
+	col_list[id] = entry
+	rs.mark_collections(true)
+	return handle
+end
+
+function M.GetCollections(self, inst)
+	if inst == nil then fail("Argument 1 missing or nil") end
+	if typeof(inst) ~= "Instance" then fail("Unable to cast value to Object") end
+	local out = {}
+	for _, entry in col_list do
+		if not entry.dead and entry.members[inst] then
+			table.insert(out, entry.handle)
+		end
+	end
+	return out
 end
 
 ------------------------------------------------------------ yielding misc

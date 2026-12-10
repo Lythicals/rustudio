@@ -1704,6 +1704,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 "friend" if int(&a) <= 0 || int(&b) <= 0 => {
                     return Ok((0, Value::Boolean(false)));
                 }
+                // Unauthenticated/offline Play sessions: Roblox's public groups endpoint
+                // answers empty membership instead of HTTP 401.
+                "groups" if rustudio_core::assets::session_client().is_none() => {
+                    return Ok((0, Value::Table(lua.create_table()?)));
+                }
                 _ => {}
             }
             let poll_res = match kind.as_str() {

@@ -240,7 +240,7 @@ local function make_user_settings()
         user_settings = create("UserSettings")
         user_settings.Name = "GlobalBasicSettings"
         user_game_settings = create("UserGameSettings")
-        user_game_settings.Name = "UserGameSettings"
+        user_game_settings.Name = "GameSettings"
         user_game_settings.Parent = user_settings
     end
     return user_settings
@@ -472,9 +472,64 @@ end
 -- runs like a serial one (task.desynchronize / synchronize are no-ops);
 -- either kind runs at the next resumption point after SendMessage.
 local actor_topics = setmetatable({}, { __mode = "k" })
+local function actor_copy(v, seen)
+    local tv = type(v)
+    if tv == "function" or tv == "thread" then return nil end
+    if tv == "userdata" then
+        local tof = typeof(v)
+        if tof == "userdata" then return nil end
+        return v
+    end
+    if tv ~= "table" then return v end
+    if seen[v] then error("tables cannot be cyclic", 0) end
+    seen[v] = true
+    local out = {}
+    local arr_n = #v
+    local has_dict = false
+    for k in v do
+        local tk = type(k)
+        if tk == "boolean" or tk == "function" or tk == "thread" then
+            error("Invalid table key type used", 0)
+        end
+        if tk ~= "number" or k < 1 or k > arr_n or k ~= math.floor(k) then
+            has_dict = true
+        end
+    end
+    if arr_n > 0 and not has_dict then
+        for i = 1, arr_n do
+            out[i] = actor_copy(v[i], seen)
+        end
+    elseif arr_n > 0 then
+        -- mixed table: Roblox SendMessage keeps array indices only
+        for i = 1, arr_n do
+            out[i] = actor_copy(v[i], seen)
+        end
+    else
+        for k, val in v do
+            local nk = k
+            if type(k) == "number" then
+                if k == math.floor(k) and k >= 1 then
+                    nk = k
+                else
+                    nk = tostring(math.floor(k))
+                end
+            elseif typeof(k) == "Instance" then
+                nk = "<Instance> (" .. tostring(k) .. ")"
+            elseif type(k) ~= "string" then
+                nk = tostring(k)
+            end
+            local cv = actor_copy(val, seen)
+            if cv ~= nil then out[nk] = cv end
+        end
+    end
+    seen[v] = nil
+    return out
+end
 local function bind_message(actor, topic, fn)
-    if type(topic) ~= "string" then error("Unable to cast value to std::string", 3) end
-    if type(fn) ~= "function" then error("Attempt to bind a non-function to message '" .. topic .. "'", 3) end
+    if fn == nil then error("Argument 2 missing or nil", 0) end
+    if type(fn) ~= "function" then error("Unable to cast " .. typeof(fn) .. " to Function", 0) end
+    if topic == nil then error("Argument 1 missing or nil", 0) end
+    topic = tostring(topic)
     local topics = actor_topics[actor]
     if not topics then topics = {}; actor_topics[actor] = topics end
     local list = topics[topic]
@@ -488,13 +543,29 @@ end
 function M.BindToMessage(self, topic, fn) return bind_message(self, topic, fn) end
 function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn) end
 function M.SendMessage(self, topic, ...)
-    if type(topic) ~= "string" then error("Unable to cast value to std::string", 2) end
-    local actor, args = self, table.pack(...)
+    if topic == nil then error("Argument 1 missing or nil", 0) end
+    if not self:IsDescendantOf(game) then
+        error("Actor:SendMessage may only be called on Actors attached to the DataModel.", 0)
+    end
+    topic = tostring(topic)
+    local raw = table.pack(...)
+    -- Validate all arguments upfront (e.g. cyclic tables, invalid key types)
+    local validated = table.create(raw.n)
+    for i = 1, raw.n do
+        validated[i] = actor_copy(raw[i], {})
+    end
+    local actor = self
     task.defer(function()
         local list = actor_topics[actor] and actor_topics[actor][topic]
         if not list then return end
         for _, c in table.clone(list) do
-            if c.Connected then task.spawn(c.fn, table.unpack(args, 1, args.n)) end
+            if c.Connected then
+                local delivery = table.create(raw.n)
+                for i = 1, raw.n do
+                    delivery[i] = actor_copy(validated[i], {})
+                end
+                task.spawn(c.fn, table.unpack(delivery, 1, raw.n))
+            end
         end
     end)
 end
@@ -516,6 +587,9 @@ local registered, reg_seq = {}, 0 -- "rbxtemp://kfs/n" → KeyframeSequence
 local sequences = {} -- AnimationId → parsed sequence, or false
 
 function M.RegisterKeyframeSequence(self, kfs)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterKeyframeSequence can only be called in Studio.", 2)
+    end
     if typeof(kfs) ~= "Instance" or not kfs:IsA("KeyframeSequence") then
         error("RegisterKeyframeSequence: KeyframeSequence expected", 2)
     end
@@ -525,6 +599,9 @@ function M.RegisterKeyframeSequence(self, kfs)
     return id
 end
 function M.RegisterAnimationClip(self, clip)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterAnimationClip can only be called in Studio.", 2)
+    end
     if typeof(clip) ~= "Instance" or not clip:IsA("AnimationClip") then
         error("RegisterAnimationClip: AnimationClip expected", 2)
     end
@@ -533,7 +610,12 @@ function M.RegisterAnimationClip(self, clip)
     registered[id] = clip
     return id
 end
-M.RegisterActiveKeyframeSequence = M.RegisterKeyframeSequence
+function M.RegisterActiveKeyframeSequence(self, kfs)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterActiveKeyframeSequence can only be used in Solo mode.", 2)
+    end
+    return M.RegisterKeyframeSequence(self, kfs)
+end
 -- The anim domain (src/domains/anim_lib.luau) registers and looks up ids too.
 function __rs_anim_register(id, clip) registered[id] = clip; sequences[id] = nil; __rs_anim_forget(id) end
 function __rs_anim_registered(id) return registered[id] end
@@ -675,7 +757,32 @@ local function parse_sequence(kfs)
         for _, list in children do table.sort(list, function(x, y) return x.t < y.t end) end
     end
     table.sort(frames, function(x, y) return x.t < y.t end)
-    return { joints = joints, frames = frames, length = length, loop = kfs.Loop, priority = kfs.Priority }
+    -- Also extract NumberPose FACS channels under Keyframes (matching Studio).
+    local facs = {}
+    local function walk_number_poses(parent, t)
+        for _, child in parent:GetChildren() do
+            if child:IsA("NumberPose") then
+                if child.Weight > 0 then
+                    local style = child.EasingStyle
+                    local mode = if style == Enum.PoseEasingStyle.Constant then 0 elseif style == Enum.PoseEasingStyle.Cubic or style == Enum.PoseEasingStyle.CubicV2 then 2 else 1
+                    local list = facs[child.Name]
+                    if not list then list = {}; facs[child.Name] = list end
+                    table.insert(list, { t = t, mode = mode, v = child.Value, left = 0, right = 0 })
+                end
+            elseif child:IsA("PoseBase") or child:IsA("Folder") then
+                walk_number_poses(child, t)
+            end
+        end
+    end
+    for _, kf in kfs:GetChildren() do
+        if kf:IsA("Keyframe") then
+            walk_number_poses(kf, kf.Time)
+        end
+    end
+    for _, list in facs do
+        table.sort(list, function(a, b) return a.t < b.t end)
+    end
+    return { joints = joints, frames = frames, facs = facs, length = length, loop = kfs.Loop, priority = kfs.Priority }
 end
 
 -- The sequence for an AnimationId: parsed, nil + true while its asset is

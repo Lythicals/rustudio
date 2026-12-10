@@ -444,13 +444,36 @@ pub(crate) struct ServerPhase {
 }
 
 impl ServerPhase {
-    fn fire_npcs(&self, rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
+    fn fire_npc_list(events: &[npc::NpcEvent], rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
         let m = |r: Ref| match map {
             Some(m) => m.get(&r).copied(),
             None => Some(r),
         };
-        for e in &self.npc_events {
+        let fire_state_ev = |h: Ref, s: State, enter: bool| {
+            match s {
+                State::Running => rt.fire(h, "Running", vec![Value::Number(0.0)]),
+                State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(enter)]),
+                State::Freefall => rt.fire(h, "FreeFalling", vec![Value::Boolean(enter)]),
+                State::FallingDown => rt.fire(h, "FallingDown", vec![Value::Boolean(enter)]),
+                State::GettingUp => rt.fire(h, "GettingUp", vec![Value::Boolean(enter)]),
+                State::Ragdoll | State::Physics => rt.fire(h, "Ragdoll", vec![Value::Boolean(enter)]),
+                State::Seated => rt.fire(h, "Seated", vec![Value::Boolean(enter), Value::Nil]),
+                State::PlatformStanding => rt.fire(h, "PlatformStanding", vec![Value::Boolean(enter)]),
+                State::Swimming => rt.fire(h, "Swimming", vec![Value::Number(0.0)]),
+                State::Climbing => rt.fire(h, "Climbing", vec![Value::Number(0.0)]),
+                State::Dead if enter && map.is_none() => rt.fire(h, "Died", vec![]),
+                _ => {}
+            }
+        };
+        for e in events {
             match e {
+                npc::NpcEvent::Prop(h, prop) => {
+                    if let Some(h) = m(*h) {
+                        if let Ok(s) = rt.lua.create_string(*prop) {
+                            rt.fire(h, "Changed", vec![Value::String(s)]);
+                        }
+                    }
+                }
                 npc::NpcEvent::State(h, old, new) => {
                     let Some(h) = m(*h) else { continue };
                     let item = |s: State| {
@@ -458,23 +481,9 @@ impl ServerPhase {
                             .and_then(|e| rustudio_engine::ltypes::enum_value(&rt.lua, e).ok())
                             .unwrap_or(Value::Nil)
                     };
+                    fire_state_ev(h, *old, false);
+                    fire_state_ev(h, *new, true);
                     rt.fire(h, "StateChanged", vec![item(*old), item(*new)]);
-                    if map.is_none() && *new == State::Dead && *old != State::Dead {
-                        rt.fire(h, "Died", vec![]);
-                    }
-                    match new {
-                        State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(true)]),
-                        State::Freefall => rt.fire(h, "FreeFalling", vec![Value::Boolean(true)]),
-                        _ => {}
-                    }
-                    if *old == State::Freefall {
-                        rt.fire(h, "FreeFalling", vec![Value::Boolean(false)]);
-                    }
-                    for (s, on) in [(*old, false), (*new, true)] {
-                        if matches!(s, State::FallingDown | State::GettingUp | State::Ragdoll) {
-                            rt.fire(h, s.enum_name(), vec![Value::Boolean(on)]);
-                        }
-                    }
                 }
                 npc::NpcEvent::Running(h, sp) => {
                     if let Some(h) = m(*h) {
@@ -488,6 +497,10 @@ impl ServerPhase {
                 }
             }
         }
+    }
+
+    fn fire_npcs(&self, rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
+        Self::fire_npc_list(&self.npc_events, rt, map);
     }
 
     fn fire_touches(&self, rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
@@ -2229,9 +2242,11 @@ impl Game {
             if s2c_lag > 0.0 || c2s_lag > 0.0 {
                 map.set_network_lag(s2c_lag, c2s_lag);
             }
+            rustudio_engine::runtime::domains::services::populate_starting_tree(&mut cdoc, Side::Client);
             let cs = init_client_core_scripts(&mut cdoc);
             client_docs.push((cdoc, map, cs));
         }
+        rustudio_engine::runtime::domains::services::populate_starting_tree(&mut server_doc, Side::Server);
         rustudio_core::load_trace::mark("play: client DataModel replicated");
         #[cfg(any(target_os = "ios", target_os = "android"))]
         rustudio_core::heap::trim();
@@ -3441,6 +3456,11 @@ impl Game {
                 }
             }
         }
+        let gui = self.doc.dom.insert(
+            player,
+            InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
+        );
+        self.doc.dom.insert(player, InstanceBuilder::new("StarterGear"));
         let backpack = self.doc.dom.insert(
             player,
             InstanceBuilder::new("Backpack").with_name("Backpack"),
@@ -3454,11 +3474,6 @@ impl Game {
                 inst.properties.insert(ustr("GameplayPaused"), Variant::Bool(true));
             }
         }
-        let gui = self.doc.dom.insert(
-            player,
-            InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
-        );
-        self.doc.dom.insert(player, InstanceBuilder::new("StarterGear"));
         // PlayerGui starts empty: StarterGui is copied in when a character
         // spawns (reset_player_gui), as on Roblox.
         let _ = gui;
@@ -3582,6 +3597,25 @@ impl Game {
                 }
             }
             cdoc.mark_tree(scripts);
+            // Reorder client Player children to match Roblox:
+            // PlayerScripts, PlayerGui, StarterGear, Backpack, then anything else.
+            let wanted = ["PlayerScripts", "PlayerGui", "StarterGear", "Backpack"];
+            let mut ordered = Vec::new();
+            for cls in wanted {
+                if let Some(ch) = cdoc.dom.get_by_ref(cplayer).and_then(|p| {
+                    p.children().iter().copied().find(|&c| {
+                        cdoc.dom.get_by_ref(c).is_some_and(|i| i.class == cls)
+                    })
+                }) {
+                    ordered.push(ch);
+                }
+            }
+            let rest: Vec<Ref> = cdoc.dom.get_by_ref(cplayer).map(|p| {
+                p.children().iter().copied().filter(|c| !ordered.contains(c)).collect()
+            }).unwrap_or_default();
+            for r in ordered.into_iter().chain(rest) {
+                cdoc.dom.transfer_within(r, cplayer);
+            }
             // ReplicatedFirst's LocalScripts run before anything else on the
             // client (Roblox docs, ReplicatedFirst; Studio Play agrees), so a
             // loading cover they parent is already there when the
@@ -4361,8 +4395,10 @@ impl Game {
                 "MaxSlopeAngle",
                 f("CharacterMaxSlopeAngle", mech::MAX_SLOPE_DEG),
             )
-            // Spawned characters carry an Animator (Animate finds it with
-            // FindFirstChildOfClass).
+            // Spawned characters carry Status and Animator (Animate finds it
+            // with FindFirstChildOfClass).
+            .with_property("DisplayName", Variant::String(self.player_display_name()))
+            .with_child(InstanceBuilder::new("Status").with_name("Status"))
             .with_child(InstanceBuilder::new("Animator").with_name("Animator"))
     }
 
@@ -4557,6 +4593,12 @@ impl Game {
         for (c, on) in body {
             if let Some(i) = self.doc.dom.get_by_ref_mut(c) {
                 i.properties.insert(ustr("CanCollide"), Variant::Bool(on));
+                if i.class == "MeshPart" {
+                    i.properties.insert(
+                        ustr("CollisionFidelity"),
+                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)),
+                    );
+                }
             }
         }
         let rig = Rig::read(&self.doc, m);
@@ -4965,7 +5007,33 @@ impl Game {
                     rig::Scales::default()
                 },
             ),
-            None => (rig, rig::BodyColors::default(), rig::Scales::default()),
+            None => (
+                rig,
+                if rig == RigType::R15 {
+                    rig::BodyColors {
+                        head: [163, 162, 165],
+                        torso: [163, 162, 165],
+                        left_arm: [163, 162, 165],
+                        right_arm: [163, 162, 165],
+                        left_leg: [163, 162, 165],
+                        right_leg: [163, 162, 165],
+                    }
+                } else {
+                    rig::BodyColors::default()
+                },
+                if rig == RigType::R15 {
+                    rig::Scales {
+                        height: 1.0,
+                        width: 1.0,
+                        depth: 1.0,
+                        head: 1.0,
+                        body_type: 0.0,
+                        proportion: 0.0,
+                    }
+                } else {
+                    rig::Scales::default()
+                },
+            ),
         }
     }
 
@@ -5139,7 +5207,20 @@ impl Game {
             self.doc.prop(humanoid, "BreakJointsOnDeath"),
             Some(Variant::Bool(false))
         );
+        let health = match self.doc.prop(humanoid, "Health") {
+            Some(Variant::Float32(v)) => v,
+            Some(Variant::Float64(v)) => v as f32,
+            _ => 0.0,
+        };
         if !break_joints {
+            if health < 0.0 {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                    rt.fire(humanoid, "HealthChanged", vec![Value::Number(0.0)]);
+                    rt.dispatch();
+                });
+                self.record(RepOp::Prop(humanoid, "Health".into()));
+            }
             self.npc_remove(model);
             return;
         }
@@ -5154,12 +5235,24 @@ impl Game {
             .doc
             .dom
             .descendants_of(model)
-            .filter(|i| rustudio_engine::rig::is_animated_joint(&i.class))
+            .filter(|i| rustudio_core::doc::is_a(&i.class, "JointInstance") || rustudio_engine::rig::is_animated_joint(&i.class))
             .map(|i| i.referent())
             .collect();
-        for m in &motors {
-            self.doc.dom.transfer_within(*m, Ref::none());
-            self.doc.mark_tree(*m);
+        if !motors.is_empty() || health < 0.0 {
+            let detach_list = motors.clone();
+            self.with_side(Side::Server, |rt, _, _| {
+                for m in detach_list {
+                    let _ = rustudio_engine::runtime::set_parent(&rt.lua, m, Ref::none());
+                }
+                if health < 0.0 {
+                    rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                    rt.fire(humanoid, "HealthChanged", vec![Value::Number(0.0)]);
+                }
+                rt.dispatch();
+            });
+            if health < 0.0 {
+                self.record(RepOp::Prop(humanoid, "Health".into()));
+            }
         }
         for b in rustudio_engine::rig::ball_sockets(&self.doc, model) {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(b) {
@@ -6476,6 +6569,36 @@ impl Game {
         {
             let _s = rustudio_core::bench::scope("p2_npc_pre");
             self.npc_pre(dt);
+            // Flush NPC state/jump events on the server in the PreAnimation
+            // window (before Stepped / PreSimulation) so server Humanoids match
+            // Roblox's frame phase.
+            let (pre_events, npc_states) = match self.play.as_mut() {
+                Some(s) => {
+                    let evs = std::mem::take(&mut s.npcs.events);
+                    let st: Vec<(Ref, &'static str)> = s.npcs.states().collect();
+                    s.npcs.client_events.extend(evs.iter().filter_map(|e| match e {
+                        npc::NpcEvent::Prop(..) => None,
+                        npc::NpcEvent::State(h, o, n) => Some(npc::NpcEvent::State(*h, *o, *n)),
+                        npc::NpcEvent::Running(h, sp) => Some(npc::NpcEvent::Running(*h, *sp)),
+                        npc::NpcEvent::Move(h, ev, sp) => Some(npc::NpcEvent::Move(*h, *ev, *sp)),
+                    }));
+                    (evs, st)
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            if !pre_events.is_empty() || !npc_states.is_empty() {
+                self.with_side(Side::Server, |rt, _, _| {
+                    if let Some(mut w) = rt.world_mut() {
+                        for (h, st) in &npc_states {
+                            w.humanoid_states.insert(*h, *st);
+                        }
+                    }
+                    if !pre_events.is_empty() {
+                        ServerPhase::fire_npc_list(&pre_events, rt, None);
+                        rt.dispatch();
+                    }
+                });
+            }
         }
         {
             let _s = rustudio_core::bench::scope("p2b_lua_pre");
@@ -6777,7 +6900,9 @@ impl Game {
         let npc_events: Vec<npc::NpcEvent> = match self.play.as_mut() {
             Some(s) => {
                 state_names.extend(s.npcs.states());
-                std::mem::take(&mut s.npcs.events)
+                let mut evs = std::mem::take(&mut s.npcs.client_events);
+                evs.extend(std::mem::take(&mut s.npcs.events));
+                evs
             }
             None => Vec::new(),
         };
@@ -6803,7 +6928,7 @@ impl Game {
                 );
                 phase.fire_touches(rt, None);
                 phase.fire_humanoid_all(rt, None, false);
-                phase.fire_npcs(rt, None);
+                // Server NPC events already fired in PreAnimation right after npc_pre.
                 if let Some(rs) = run_service {
                     if let Some(sim_dt) = post_simulation_dt(sim_frames, dt) {
                         rt.fire(rs, "PostSimulation", vec![Value::Number(sim_dt)]);
@@ -7144,6 +7269,7 @@ impl Game {
         }
         // StyleSheets once more after every script of this frame ran
         // (RenderStepped's last), before it is drawn: gui_input::restyle.
+        self.with_side(Side::Server, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));
         for idx in 0..client_count {
             self.swap_client(idx);
             self.with_side(Side::Client, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));
@@ -8870,7 +8996,7 @@ mod client_start_order_tests {
             local card = rule(".card", 0, sheet, { BackgroundTransparency = 0.5 })
             local card2 = rule(".card", 1, sheet, { BackgroundTransparency = 0.25 })
             rule("> TextLabel", 0, card, { TextTransparency = 0.5 })
-            rule(".dark TextLabel", 2, sheet, { TextTransparency = 0.75 })
+            rule(".dark >> TextLabel", 2, sheet, { TextTransparency = 0.75 })
             rule(".round::UICorner", 0, sheet, { CornerRadius = UDim.new(0, 8) })
             local g = Instance.new("ScreenGui") g.Parent = pg
             local link = Instance.new("StyleLink") link.StyleSheet = sheet link.Parent = g

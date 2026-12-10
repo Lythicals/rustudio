@@ -1433,6 +1433,10 @@ impl Game {
                         s.game.forced_state = Some(state);
                     }
                 }
+            } else if side == Side::Server {
+                if let Some(s) = self.play.as_mut() {
+                    s.npcs.forced.insert(h, state);
+                }
             }
         }
         for (seat, h) in reqs.sits {
@@ -1459,6 +1463,15 @@ impl Game {
                         } else {
                             s.game.states_off.insert(state);
                         }
+                    }
+                }
+            } else if side == Side::Server {
+                if let Some(s) = self.play.as_mut() {
+                    let entry = s.npcs.states_off.entry(h).or_default();
+                    if on {
+                        entry.remove(&state);
+                    } else {
+                        entry.insert(state);
                     }
                 }
             }
@@ -1523,6 +1536,10 @@ impl Game {
         }
         self.unequip_tool();
         self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, model));
+        let in_ws = self.doc.workspace().is_some_and(|ws| self.doc.is_ancestor(ws, model));
+        if !in_ws {
+            return;
+        }
         let handle = tool_handle(&self.doc, tool);
         let parts: Vec<Ref> = self
             .doc
@@ -1552,7 +1569,8 @@ impl Game {
             });
         }
         self.with_side(Side::Server, |rt, _, _| {
-            rt.fire(tool, "Equipped", vec![Value::Nil])
+            let m = rt.begin_tool_mouse();
+            rt.fire(tool, "Equipped", vec![m]);
         });
     }
 

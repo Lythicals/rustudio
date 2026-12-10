@@ -177,8 +177,10 @@ impl Game {
             } else {
                 if !fixed {
                     rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                    rt.dispatch();
                 }
                 rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                rt.dispatch();
                 rt.fire(rs, "PreSimulation", vec![d.clone()]);
             }
             rt.dispatch();
@@ -203,8 +205,10 @@ impl Game {
                 } else {
                     if !fixed {
                         rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                        rt.dispatch();
                     }
                     rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                    rt.dispatch();
                     rt.fire(rs, "PreSimulation", vec![d.clone()]);
                 }
                 rt.dispatch();

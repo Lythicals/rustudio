@@ -54,6 +54,13 @@ static EXTRA_STUBS: &[Stub] = &[
         read_only: false,
     },
     Stub {
+        class: "Folder",
+        member: "ExplorerIconContent",
+        kind: Kind::Property,
+        default: "Content.none",
+        read_only: false,
+    },
+    Stub {
         class: "FeatureMatchingService",
         member: "CreateTable",
         kind: Kind::Function,
@@ -86,6 +93,48 @@ static EXTRA_STUBS: &[Stub] = &[
         member: "BindToSimulationParallel",
         kind: Kind::Function,
         default: "nil",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamReader",
+        member: "GetConnectedWires",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamReader",
+        member: "GetInputPins",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamReader",
+        member: "GetOutputPins",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamWriter",
+        member: "GetConnectedWires",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamWriter",
+        member: "GetInputPins",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamWriter",
+        member: "GetOutputPins",
+        kind: Kind::Function,
+        default: "{}",
         read_only: false,
     },
 ];
@@ -505,6 +554,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
     matches!(
         (class, member),
         ("AdGui", "GetGuiObjectsAtPosition")
+            | ("Actor", "BindToMessage" | "BindToMessageParallel" | "SendMessage")
             | ("AdService", "CreateAdRewardFromDevProductId" | "GetAdAvailabilityNowAsync" | "GetCampaignEligibilityAsync" | "RegisterAdOpportunityAsync" | "RegisterDisclosureButton" | "RegisterImpressionSource" | "ShowRewardedVideoAdAsync" | "UnregisterAdOpportunity")
             | ("AlignOrientation", "GetDebugAppliedForce" | "GetDebugAppliedTorque")
             | ("AnalyticsService", "FireCustomEvent" | "FireEvent" | "FireInGameEconomyEvent" | "FireLogEvent" | "FirePlayerProgressionEvent" | "GetPlayerSegmentsAsync")
@@ -575,7 +625,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("StyleQuery", "SetConditions")
             | ("StyleRule", "InsertStyleRule" | "SetProperties" | "SetPropertyTransitions" | "SetStyleRules")
             | ("StyleSheet", "SetDerives")
-            | ("TeleportService", "GetPlayerPlaceInstanceAsync" | "PromptExperienceDetailsAsync" | "SetTeleportGui" | "Teleport" | "TeleportPartyAsync" | "TeleportToPlaceInstance" | "TeleportToPrivateServer" | "TeleportToSpawnByName")
+            | ("TeleportService", "GetPlayerPlaceInstanceAsync" | "PromptExperienceDetailsAsync" | "ReserveServer" | "ReserveServerAsync" | "SetTeleportGui" | "Teleport" | "TeleportAsync" | "TeleportPartyAsync" | "TeleportToPlaceInstance" | "TeleportToPrivateServer" | "TeleportToSpawnByName")
             | ("Terrain", "AutowedgeCell" | "AutowedgeCells" | "CellCenterToWorld" | "CellCornerToWorld" | "CopyRegion" | "FillBall" | "FillBlock" | "FillCylinder" | "FillRegion" | "FillWedge" | "GetCell" | "GetMaterialColor" | "GetMaterialSlot" | "GetWaterCell" | "PasteRegion" | "ReplaceMaterial" | "ResetMaterialSlot" | "SetCell" | "SetCells" | "SetMaterialColor" | "SetMaterialSlot" | "SetWaterCell" | "WorldToCell" | "WorldToCellPreferEmpty" | "WorldToCellPreferSolid")
             | ("TestService", "Check" | "Checkpoint" | "Error" | "Fail" | "Message" | "RegisterSuite" | "RegisterTest" | "Require" | "Warn")
             | ("TextChannel", "AddUserAsync" | "SetDirectChatRequester")
@@ -685,8 +735,18 @@ pub fn prevalidate_method_args(
     }
     // ContextActionService and CollectionService perform their own exact
     // Roblox argument validation and warnings in their domain handlers.
-    if matches!(owner_class, "ContextActionService" | "CollectionService")
-        || matches!(class, "ContextActionService" | "CollectionService")
+    if matches!(owner_class, "ContextActionService" | "CollectionService" | "PhysicsService")
+        || matches!(class, "ContextActionService" | "CollectionService" | "PhysicsService")
+        || (matches!(owner_class, "WorldRoot" | "Workspace" | "WorldModel")
+            && matches!(
+                member,
+                "CollisionGroupSetCollidable"
+                    | "RegisterCollisionGroup"
+                    | "UnregisterCollisionGroup"
+                    | "RenameCollisionGroup"
+                    | "CollisionGroupsAreCollidable"
+                    | "IsCollisionGroupRegistered"
+            ))
     {
         return Ok(None);
     }
@@ -840,7 +900,7 @@ pub fn validate_method_args(
         return Ok(None);
     };
     let lookup_class = match (class, member) {
-        ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires") => "AudioAnalyzer",
+        ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires" | "GetInputPins" | "GetOutputPins") => "AudioAnalyzer",
         _ => class,
     };
     let Some((owner_class, m)) = api.lookup(lookup_class, member) else {

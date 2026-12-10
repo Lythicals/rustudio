@@ -201,10 +201,58 @@ fn type_table(lua: &Lua, t: &J, prop: bool) -> mlua::Result<Table> {
             }
         }
     }
+    out.set_readonly(true);
     Ok(out)
 }
 
-fn default_value(lua: &Lua, s: &str) -> mlua::Result<Value> {
+fn default_value(lua: &Lua, s: &str, ty: &J) -> mlua::Result<Value> {
+    let cat = ty["Category"].as_str().unwrap_or("");
+    let tname = ty["Name"].as_str().unwrap_or("");
+    if tname == "RaycastParams" {
+        let v: Value = lua.load("return RaycastParams.new()").eval()?;
+        return Ok(v);
+    }
+    if tname == "OverlapParams" {
+        let v: Value = lua.load("return OverlapParams.new()").eval()?;
+        return Ok(v);
+    }
+    if matches!(tname, "Dictionary" | "Array" | "Map" | "ValueTable" | "ValueArray") {
+        let t = lua.create_table()?;
+        t.set_readonly(true);
+        return Ok(Value::Table(t));
+    }
+    if tname == "Vector3" {
+        let nums: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
+        let v = if nums.len() == 3 {
+            glam::Vec3::new(nums[0], nums[1], nums[2])
+        } else {
+            glam::Vec3::ZERO
+        };
+        return crate::runtime::domains::world::util::vec3(lua, v);
+    }
+    if tname == "Vector2" {
+        let nums: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
+        let v = if nums.len() == 2 {
+            glam::Vec2::new(nums[0], nums[1])
+        } else {
+            glam::Vec2::ZERO
+        };
+        return Ok(Value::UserData(lua.create_userdata(crate::ltypes::LVector2(v))?));
+    }
+    if tname == "CFrame" {
+        return crate::runtime::domains::world::util::cframe(lua, rustudio_core::math::Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+    }
+    if cat == "Enum" {
+        if let Ok(en) = lua.globals().get::<Table>("Enum") {
+            if let Ok(et) = en.get::<Table>(tname) {
+                if let Ok(item) = et.get::<Value>(s) {
+                    if !matches!(item, Value::Nil) {
+                        return Ok(item);
+                    }
+                }
+            }
+        }
+    }
     Ok(match s {
         "true" => Value::Boolean(true),
         "false" => Value::Boolean(false),
@@ -228,6 +276,7 @@ fn display(lua: &Lua, m: &J, with_category: bool) -> mlua::Result<Table> {
             d.set("DeprecationMessage", format!("Use `{p}` instead."))?;
         }
     }
+    d.set_readonly(true);
     Ok(d)
 }
 
@@ -238,14 +287,133 @@ fn params(lua: &Lua, m: &J) -> mlua::Result<Table> {
         e.set("Name", p["Name"].as_str().unwrap_or(""))?;
         e.set("Type", type_table(lua, &p["Type"], false)?)?;
         if let Some(d) = p.get("Default").and_then(|d| d.as_str()) {
-            e.set("DefaultValue", default_value(lua, d)?)?;
+            e.set("DefaultValue", default_value(lua, d, &p["Type"])?)?;
         }
+        e.set_readonly(true);
         t.set(i + 1, e)?;
     }
+    t.set_readonly(true);
     Ok(t)
 }
 
-fn member(lua: &Lua, owner: &str, m: &J) -> mlua::Result<Option<Table>> {
+struct FilterOpts {
+    exclude_inherited: bool,
+    exclude_display: bool,
+    is_a: Option<String>,
+}
+
+fn parse_filter(v: &Value, what: &str, is_class_filter: bool) -> mlua::Result<FilterOpts> {
+    let t = match v {
+        Value::Nil => {
+            return Ok(FilterOpts {
+                exclude_inherited: false,
+                exclude_display: false,
+                is_a: None,
+            });
+        }
+        Value::Table(t) => t,
+        Value::Number(_) | Value::Integer(_) => {
+            return Err(mlua::Error::RuntimeError("Unable to cast double to Dictionary".into()));
+        }
+        Value::String(_) => {
+            return Err(mlua::Error::RuntimeError("Unable to cast string to Dictionary".into()));
+        }
+        Value::Boolean(_) => {
+            return Err(mlua::Error::RuntimeError("Unable to cast bool to Dictionary".into()));
+        }
+        _ => {
+            return Err(mlua::Error::RuntimeError("Unable to cast value to Dictionary".into()));
+        }
+    };
+    if !matches!(t.raw_get::<Value>(1)?, Value::Nil) {
+        return Err(mlua::Error::RuntimeError("Unable to cast Array to Dictionary".into()));
+    }
+    match t.raw_get::<Value>("Security")? {
+        Value::Nil => {}
+        Value::UserData(u) if u.is::<LCaps>() => {}
+        _ => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{what}'s Security field is expected to be type SecurityCapabilities"
+            )));
+        }
+    }
+    let is_a = if is_class_filter {
+        match t.raw_get::<Value>("IsA")? {
+            Value::Nil => None,
+            Value::String(s) => Some(s.to_string_lossy()),
+            _ => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{what}'s IsA field is expected to be type string"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let exclude_inherited = if !is_class_filter {
+        match t.raw_get::<Value>("ExcludeInherited")? {
+            Value::Nil => false,
+            Value::Boolean(b) => b,
+            _ => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{what}'s ExcludeInherited field is expected to be type bool"
+                )));
+            }
+        }
+    } else {
+        false
+    };
+    let exclude_display = match t.raw_get::<Value>("ExcludeDisplay")? {
+        Value::Nil => false,
+        Value::Boolean(b) => b,
+        _ => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{what}'s ExcludeDisplay field is expected to be type bool"
+            )));
+        }
+    };
+    Ok(FilterOpts {
+        exclude_inherited,
+        exclude_display,
+        is_a,
+    })
+}
+
+fn class_name_arg(lua: &Lua, v: &Value) -> mlua::Result<Option<String>> {
+    match v {
+        Value::Nil => Err(mlua::Error::RuntimeError("Argument 2 missing or nil".into())),
+        Value::String(s) => Ok(Some(s.to_string_lossy())),
+        Value::Number(n) => Ok(Some(format!("{n}"))),
+        Value::Integer(n) => Ok(Some(format!("{n}"))),
+        Value::UserData(u) => {
+            if u.is::<crate::runtime::LInst>() {
+                return Ok(Some("Instance".to_string()));
+            }
+            Ok(None)
+        }
+        Value::Boolean(_) => {
+            if let Ok(mut w) = crate::runtime::world(lua) {
+                w.output.push((
+                    rustudio_core::log::Level::Warn,
+                    "argument #1 expects a string, but boolean was passed".to_string(),
+                ));
+            }
+            Ok(None)
+        }
+        Value::Table(_) => {
+            if let Ok(mut w) = crate::runtime::world(lua) {
+                w.output.push((
+                    rustudio_core::log::Level::Warn,
+                    "argument #1 expects a string, but table was passed".to_string(),
+                ));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn member(lua: &Lua, owner: &str, m: &J, exclude_display: bool) -> mlua::Result<Option<Table>> {
     let kind = m["MemberType"].as_str().unwrap_or("");
     let t = lua.create_table()?;
     t.set("Name", m["Name"].as_str().unwrap_or(""))?;
@@ -263,8 +431,36 @@ fn member(lua: &Lua, owner: &str, m: &J) -> mlua::Result<Option<Table>> {
     match kind {
         "Property" => {
             let tg = tags(m);
-            t.set("Type", type_table(lua, &m["ValueType"], true)?)?;
-            t.set("Display", display(lua, m, true)?)?;
+            let vt = &m["ValueType"];
+            t.set("Type", type_table(lua, vt, true)?)?;
+            if !exclude_display {
+                t.set("Display", display(lua, m, true)?)?;
+            }
+            if vt["Name"].as_str() == Some("Content") || vt["Name"].as_str() == Some("ContentId") {
+                let pname = m["Name"].as_str().unwrap_or("");
+                let asset_kind = if pname.contains("Mesh") || pname.contains("Cage") {
+                    Some("Mesh")
+                } else if pname.contains("Sound") || pname.contains("Audio") {
+                    Some("Audio")
+                } else if pname.contains("Animation") {
+                    Some("Animation")
+                } else if pname.contains("Texture") || pname.contains("Image") || pname.contains("Icon") {
+                    Some("Image")
+                } else {
+                    None
+                };
+                if let Some(ak) = asset_kind {
+                    if let Ok(en) = lua.globals().get::<Table>("Enum") {
+                        if let Ok(at) = en.get::<Table>("AssetType") {
+                            if let Ok(item) = at.get::<Value>(ak) {
+                                if !matches!(item, Value::Nil) {
+                                    t.set("ContentType", item)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             t.set(
                 "Serialized",
                 m.get("Serialization").and_then(|s| s["CanSave"].as_bool()).unwrap_or(false),
@@ -285,7 +481,9 @@ fn member(lua: &Lua, owner: &str, m: &J) -> mlua::Result<Option<Table>> {
             };
             t.set("ReturnType", type_table(lua, &ret, false)?)?;
             t.set("Parameters", params(lua, m)?)?;
-            t.set("Display", display(lua, m, false)?)?;
+            if !exclude_display {
+                t.set("Display", display(lua, m, false)?)?;
+            }
             if sec_ok("Call") {
                 let c = cap.and_then(|c| if c.is_array() { Some(c) } else { c.get("Call") });
                 permits.set("Call", caps(lua, c)?)?;
@@ -296,7 +494,9 @@ fn member(lua: &Lua, owner: &str, m: &J) -> mlua::Result<Option<Table>> {
         }
         "Event" => {
             t.set("Parameters", params(lua, m)?)?;
-            t.set("Display", display(lua, m, false)?)?;
+            if !exclude_display {
+                t.set("Display", display(lua, m, false)?)?;
+            }
             if sec_ok("Listen") {
                 let c = cap.and_then(|c| if c.is_array() { Some(c) } else { c.get("Listen") });
                 permits.set("Listen", caps(lua, c)?)?;
@@ -304,28 +504,13 @@ fn member(lua: &Lua, owner: &str, m: &J) -> mlua::Result<Option<Table>> {
         }
         _ => return Ok(None),
     }
+    permits.set_readonly(true);
     t.set("Permits", permits)?;
+    t.set_readonly(true);
     Ok(Some(t))
 }
 
-/// The filter's fields: ExcludeInherited, and Security (must be a
-/// SecurityCapabilities, Studio: "ReflectionClassFilter's Security field is
-/// expected to be type SecurityCapabilities").
-fn filter(v: &Value, what: &str) -> mlua::Result<bool> {
-    let Value::Table(t) = v else { return Ok(false) };
-    match t.get::<Value>("Security")? {
-        Value::Nil => {}
-        Value::UserData(u) if u.is::<LCaps>() => {}
-        _ => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "{what}'s Security field is expected to be type SecurityCapabilities"
-            )))
-        }
-    }
-    Ok(matches!(t.get::<Value>("ExcludeInherited")?, Value::Boolean(true)))
-}
-
-fn class_table(lua: &Lua, d: &Dump, c: &J) -> mlua::Result<Table> {
+fn class_table(lua: &Lua, d: &Dump, c: &J, exclude_display: bool) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     let name = c["Name"].as_str().unwrap_or("");
     t.set("Name", name)?;
@@ -339,12 +524,17 @@ fn class_table(lua: &Lua, d: &Dump, c: &J) -> mlua::Result<Table> {
         .filter_map(|x| x["Name"].as_str())
         .collect();
     if !subs.is_empty() {
-        t.set("Subclasses", lua.create_sequence_from(subs)?)?;
+        let st = lua.create_sequence_from(subs)?;
+        st.set_readonly(true);
+        t.set("Subclasses", st)?;
     }
     t.set("Serialized", true)?;
-    let disp = lua.create_table()?;
-    disp.set("Category", "General")?;
-    t.set("Display", disp)?;
+    if !exclude_display {
+        let disp = lua.create_table()?;
+        disp.set("Category", "General")?;
+        disp.set_readonly(true);
+        t.set("Display", disp)?;
+    }
     let permits = lua.create_table()?;
     let tg = tags(c);
     if tg.contains(&"Service") {
@@ -352,35 +542,65 @@ fn class_table(lua: &Lua, d: &Dump, c: &J) -> mlua::Result<Table> {
     } else if !tg.contains(&"NotCreatable") {
         permits.set("New", caps(lua, None)?)?;
     }
+    permits.set_readonly(true);
     t.set("Permits", permits)?;
+    t.set_readonly(true);
     Ok(t)
 }
 
-pub fn get_class(lua: &Lua, name: &str, f: &Value) -> mlua::Result<Value> {
-    filter(f, "ReflectionClassFilter")?;
+pub fn get_class_val(lua: &Lua, name_val: &Value, f: &Value) -> mlua::Result<Value> {
+    let Some(name) = class_name_arg(lua, name_val)? else {
+        return Ok(Value::Nil);
+    };
     let Some(d) = dump() else { return Ok(Value::Nil) };
-    match class(d, name) {
-        Some(c) => Ok(Value::Table(class_table(lua, d, c)?)),
-        None => Ok(Value::Nil),
+    let Some(c) = class(d, &name) else {
+        if !matches!(f, Value::Nil | Value::Table(_)) {
+            parse_filter(f, "ReflectionClassFilter", true)?;
+        }
+        return Ok(Value::Nil);
+    };
+    let opts = parse_filter(f, "ReflectionClassFilter", true)?;
+    if let Some(ref base) = opts.is_a {
+        if !rustudio_core::doc::is_a(&name, base) {
+            return Ok(Value::Nil);
+        }
     }
+    Ok(Value::Table(class_table(lua, d, c, opts.exclude_display)?))
 }
 
 pub fn get_classes(lua: &Lua, f: &Value) -> mlua::Result<Value> {
-    filter(f, "ReflectionClassFilter")?;
+    let opts = parse_filter(f, "ReflectionClassFilter", true)?;
     let out = lua.create_table()?;
+    let mut idx = 0usize;
     if let Some(d) = dump() {
-        for (i, c) in d.classes.iter().enumerate() {
-            out.set(i + 1, class_table(lua, d, c)?)?;
+        for c in &d.classes {
+            if let Some(ref base) = opts.is_a {
+                let cname = c["Name"].as_str().unwrap_or("");
+                if !rustudio_core::doc::is_a(cname, base) {
+                    continue;
+                }
+            }
+            idx += 1;
+            out.set(idx, class_table(lua, d, c, opts.exclude_display)?)?;
         }
     }
+    out.set_readonly(true);
     Ok(Value::Table(out))
 }
 
 /// GetPropertiesOfClass / GetMethodsOfClass / GetEventsOfClass.
-pub fn members_of(lua: &Lua, class_name: &str, kind: &str, f: &Value) -> mlua::Result<Value> {
-    let own_only = filter(f, "ReflectionMemberFilter")?;
+pub fn members_of_val(lua: &Lua, class_val: &Value, kind: &str, f: &Value) -> mlua::Result<Value> {
+    let Some(class_name) = class_name_arg(lua, class_val)? else {
+        return Ok(Value::Nil);
+    };
     let Some(d) = dump() else { return Ok(Value::Nil) };
-    let Some(mut c) = class(d, class_name) else { return Ok(Value::Nil) };
+    let Some(mut c) = class(d, &class_name) else {
+        if !matches!(f, Value::Nil | Value::Table(_)) {
+            parse_filter(f, "ReflectionMemberFilter", false)?;
+        }
+        return Ok(Value::Nil);
+    };
+    let opts = parse_filter(f, "ReflectionMemberFilter", false)?;
     let out = lua.create_table()?;
     let mut n = 0;
     loop {
@@ -393,12 +613,12 @@ pub fn members_of(lua: &Lua, class_name: &str, kind: &str, f: &Value) -> mlua::R
             .collect();
         ms.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
         for m in ms {
-            if let Some(t) = member(lua, owner, m)? {
+            if let Some(t) = member(lua, owner, m, opts.exclude_display)? {
                 n += 1;
                 out.set(n, t)?;
             }
         }
-        if own_only {
+        if opts.exclude_inherited {
             break;
         }
         match c["Superclass"].as_str().and_then(|s| class(d, s)) {
@@ -406,5 +626,6 @@ pub fn members_of(lua: &Lua, class_name: &str, kind: &str, f: &Value) -> mlua::R
             None => break,
         }
     }
+    out.set_readonly(true);
     Ok(Value::Table(out))
 }
