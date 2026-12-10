@@ -85,6 +85,7 @@ struct NpcView {
 }
 
 pub(super) enum NpcEvent {
+    Prop(Ref, &'static str),
     State(Ref, State, State),
     Running(Ref, f32),
     Move(Ref, &'static str, f32),
@@ -99,6 +100,12 @@ pub(crate) struct Npcs {
     pub(super) dead: rustc_hash::FxHashSet<Ref>,
     scan_in: u32,
     pub(super) events: Vec<NpcEvent>,
+    /// Events already dispatched on the server in PreAnimation, queued for client replication.
+    pub(super) client_events: Vec<NpcEvent>,
+    /// Pending `Humanoid:ChangeState(s)` requests for server NPCs.
+    pub(super) forced: rustc_hash::FxHashMap<Ref, String>,
+    /// Per-NPC disabled HumanoidStateType names (`Humanoid:SetStateEnabled`).
+    pub(super) states_off: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<String>>,
     /// Descendant of a driven model → (the model, whether it is a BasePart).
     member_of: rustc_hash::FxHashMap<Ref, (Ref, bool)>,
     /// Every Humanoid seen under Workspace since the last full scan (some may
@@ -377,12 +384,26 @@ impl Game {
                 self.npc_remove(model);
                 continue;
             }
+            let eval_sm = !matches!(
+                self.doc.prop_key(humanoid, rustudio_core::ukey!("EvaluateStateMachine")),
+                Some(Variant::Bool(false))
+            );
+            if !eval_sm {
+                if let Some(s) = self.play.as_mut() {
+                    s.physics.set_humanoid_ctl(model, None);
+                }
+                continue;
+            }
             let health = match self.doc.prop_key(humanoid, rustudio_core::ukey!("Health")) {
                 Some(Variant::Float32(v)) => v,
                 Some(Variant::Float64(v)) => v as f32,
                 _ => 100.0,
             };
-            if health <= 0.0 {
+            let dead_disabled = self
+                .play
+                .as_ref()
+                .is_some_and(|s| s.npcs.states_off.get(&humanoid).is_some_and(|o| o.contains("Dead")));
+            if health <= 0.0 && !dead_disabled {
                 self.kill_npc(humanoid);
                 continue;
             }
@@ -584,7 +605,13 @@ impl Game {
             n.had_floor = floor.is_some();
             n.floor_part = floor.and_then(|f| f.1);
             let full_hip = n.shape.root_size.y * 0.5 + view.legs + hip_height;
-            let jump = std::mem::take(&mut n.jump) || jump_prop;
+            let forced = s.npcs.forced.remove(&humanoid);
+            let off = s.npcs.states_off.get(&humanoid);
+            let is_off = |name: &str| off.is_some_and(|set| set.contains(name));
+            let jump_allowed = jump_velocity > 0.0 && !is_off("Jumping");
+            let jump = (std::mem::take(&mut n.jump) || jump_prop) && jump_allowed;
+            let sit_eff = sit && !is_off("Seated");
+            let platform_eff = platform && !is_off("PlatformStanding");
             let (in_water, submerged) = s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, n.shape.root_size);
             let inp = FrameIn {
                 dt,
@@ -595,9 +622,9 @@ impl Game {
                 camera_relative: None,
                 jump,
                 jump_velocity,
-                sit,
+                sit: sit_eff,
                 has_seat: false,
-                platform_stand: platform,
+                platform_stand: platform_eff,
                 dead: false,
                 anchored: false,
                 floor: floor.map(|f| f.0),
@@ -613,13 +640,44 @@ impl Game {
                 root_w,
                 torso_up: Some(root_xf.rot.y_axis),
             };
-            let change = n.hum.frame(&inp).changed;
+            let mut want_die = false;
+            let change = if let Some(req) = forced {
+                let norm = match req.as_str() {
+                    "RunningNoPhysics" | "StrafingNoPhysics" => "Running",
+                    other => other,
+                };
+                if norm == "Dead" {
+                    if !is_off("Dead") {
+                        want_die = true;
+                    }
+                    None
+                } else if let Some(to) = State::from_name(norm) {
+                    let prev = n.hum.state;
+                    if to != prev {
+                        n.hum.state = to;
+                        Some((prev, to))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if n.hum.state == State::Physics {
+                None
+            } else {
+                n.hum.frame(&inp).changed
+            };
+            if want_die {
+                self.kill_npc(humanoid);
+                continue;
+            }
             // Humanoid.Jump is a latch, not a held input: Studio sets it back
             // to false as the jump starts (Jumping), and a Jump set in the air
             // is dropped on landing (Landed) without a second jump. Left true
             // it would jump again on every landing.
             if jump_prop && matches!(change, Some((_, State::Jumping | State::Landed))) {
                 jump_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "Jump"));
             }
             // (the arbiter answers for the new state and targets: see hum_pre)
             let level = match s.physics.humanoid_body(model) {

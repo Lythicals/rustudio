@@ -587,6 +587,9 @@ local registered, reg_seq = {}, 0 -- "rbxtemp://kfs/n" → KeyframeSequence
 local sequences = {} -- AnimationId → parsed sequence, or false
 
 function M.RegisterKeyframeSequence(self, kfs)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterKeyframeSequence can only be called in Studio.", 2)
+    end
     if typeof(kfs) ~= "Instance" or not kfs:IsA("KeyframeSequence") then
         error("RegisterKeyframeSequence: KeyframeSequence expected", 2)
     end
@@ -596,6 +599,9 @@ function M.RegisterKeyframeSequence(self, kfs)
     return id
 end
 function M.RegisterAnimationClip(self, clip)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterAnimationClip can only be called in Studio.", 2)
+    end
     if typeof(clip) ~= "Instance" or not clip:IsA("AnimationClip") then
         error("RegisterAnimationClip: AnimationClip expected", 2)
     end
@@ -604,7 +610,12 @@ function M.RegisterAnimationClip(self, clip)
     registered[id] = clip
     return id
 end
-M.RegisterActiveKeyframeSequence = M.RegisterKeyframeSequence
+function M.RegisterActiveKeyframeSequence(self, kfs)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterActiveKeyframeSequence can only be used in Solo mode.", 2)
+    end
+    return M.RegisterKeyframeSequence(self, kfs)
+end
 -- The anim domain (src/domains/anim_lib.luau) registers and looks up ids too.
 function __rs_anim_register(id, clip) registered[id] = clip; sequences[id] = nil; __rs_anim_forget(id) end
 function __rs_anim_registered(id) return registered[id] end
@@ -746,7 +757,32 @@ local function parse_sequence(kfs)
         for _, list in children do table.sort(list, function(x, y) return x.t < y.t end) end
     end
     table.sort(frames, function(x, y) return x.t < y.t end)
-    return { joints = joints, frames = frames, length = length, loop = kfs.Loop, priority = kfs.Priority }
+    -- Also extract NumberPose FACS channels under Keyframes (matching Studio).
+    local facs = {}
+    local function walk_number_poses(parent, t)
+        for _, child in parent:GetChildren() do
+            if child:IsA("NumberPose") then
+                if child.Weight > 0 then
+                    local style = child.EasingStyle
+                    local mode = if style == Enum.PoseEasingStyle.Constant then 0 elseif style == Enum.PoseEasingStyle.Cubic or style == Enum.PoseEasingStyle.CubicV2 then 2 else 1
+                    local list = facs[child.Name]
+                    if not list then list = {}; facs[child.Name] = list end
+                    table.insert(list, { t = t, mode = mode, v = child.Value, left = 0, right = 0 })
+                end
+            elseif child:IsA("PoseBase") or child:IsA("Folder") then
+                walk_number_poses(child, t)
+            end
+        end
+    end
+    for _, kf in kfs:GetChildren() do
+        if kf:IsA("Keyframe") then
+            walk_number_poses(kf, kf.Time)
+        end
+    end
+    for _, list in facs do
+        table.sort(list, function(a, b) return a.t < b.t end)
+    end
+    return { joints = joints, frames = frames, facs = facs, length = length, loop = kfs.Loop, priority = kfs.Priority }
 end
 
 -- The sequence for an AnimationId: parsed, nil + true while its asset is

@@ -2050,9 +2050,11 @@ methods["StyleRule.SetPropertyTransitions"] = function(r, t)
 end
 local rule_sel_err_cache = setmetatable({}, { __mode = "k" })
 get["StyleRule.SelectorError"] = function(r)
-    local err = G.style_selector_error(r)
-    rule_sel_err_cache[r] = err
-    return err
+    local cached = rule_sel_err_cache[r]
+    if cached ~= nil then
+        return cached
+    end
+    return ""
 end
 
 local function rules_of(base)
@@ -2397,7 +2399,10 @@ local function set_want(c, inst)
         if props and next(props) then
             local tr = rule_trans[r]
             local def_tr = tr and tr["*"]
+            local cls = inst.ClassName
             for k, v in props do
+                local tk = G.style_prop_target(cls, k)
+                if not tk then continue end
                 local val = v
                 if type(v) == "string" and string.sub(v, 1, 1) == "$" then
                     val = tok[v]
@@ -2410,8 +2415,8 @@ local function set_want(c, inst)
                 end
                 if val ~= nil then
                     if not t then t = {} end
-                    t[k] = val
-                    local tw = (tr and tr[k]) or def_tr
+                    t[tk] = val
+                    local tw = (tr and tr[k]) or (tr and tr[tk]) or def_tr
                     if tw then
                         if not ttr then ttr = {} end
                         ttr[k] = tw
@@ -2778,6 +2783,7 @@ function step_styles(style_rev, w, h, hover_sig)
         local inst_dirty = pending_all or pending_dirty[inst] == true
         local inst_ov = style_overridden[inst]
         local inst_tr = merged_tr[inst]
+        local inst_styled_changed = false
         for k, val in props do
             if not inst_dirty then
                 if orig[k] ~= nil and last[k] == val then
@@ -2819,6 +2825,7 @@ function step_styles(style_rev, w, h, hover_sig)
             end
             if orig[k] and last[k] ~= val then
                 last[k] = val
+                inst_styled_changed = true
                 local tw = inst_tr and inst_tr[k]
                 if tw then
                     pcall(play_style_tween, inst, tw, k, val)
@@ -2827,6 +2834,9 @@ function step_styles(style_rev, w, h, hover_sig)
                 end
             end
         end
+        if inst_styled_changed then
+            fire(inst, "StyledPropertiesChanged")
+        end
     end
     end)
     G.profile_step(9, function()
@@ -2834,12 +2844,19 @@ function step_styles(style_rev, w, h, hover_sig)
         local orig = styled[inst]
         if not orig then continue end
         local props = merged[inst]
+        local restored = false
         for k, o in orig do
             if not props or props[k] == nil then
-                if inst.Parent then pcall(set_prop, inst, k, o[1]) end
+                if inst.Parent then
+                    pcall(set_prop, inst, k, o[1])
+                    restored = true
+                end
                 orig[k] = nil
                 if style_targets[inst] then style_targets[inst][k] = nil end
             end
+        end
+        if restored then
+            fire(inst, "StyledPropertiesChanged")
         end
         if next(orig) == nil then
             styled[inst] = nil

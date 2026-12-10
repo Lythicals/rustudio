@@ -321,6 +321,7 @@ const ANY_KEY: &[(&str, &str)] = &[
     // ugs() / stats_prop
     ("services", "UserGameSettings"),
     ("services", "Stats"),
+    ("services", "GetTextBoundsParams"),
     // settings()' items: studio_settings' store answers the dialog's members
     ("services", "Studio"),
     ("services", "DebugSettings"),
@@ -417,6 +418,8 @@ const NEWINDEX_ANY: &[(&str, &str)] = &[
     ("services", "LuaSettings"),
     ("services", "TaskScheduler"),
     ("services", "Lighting"),
+    ("services", "GetTextBoundsParams"),
+    ("services", "Terrain"),
     // __rs_pc_set
     ("players_chat", "TextChatMessage"),
 ];

@@ -1304,6 +1304,18 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(is_prop)
         })?,
     )?;
+    // Roblox's per-class styleable property table (adapted from
+    // roblox-engine-emulator data/styled-properties.txt & styles/cast.rs).
+    g.set(
+        "style_prop_target",
+        lua.create_function(|lua, (class, prop): (String, String)| {
+            if let Some(target) = style_prop_target_for(&class, &prop) {
+                Ok(Value::String(lua.create_string(target)?))
+            } else {
+                Ok(Value::Nil)
+            }
+        })?,
+    )?;
     // The StyleLinks that apply this restyle, as `{ link, sheet, root, covered }`:
     // a link with a StyleSheet, a Parent and in the DataModel. `covered` when
     // another link to the same sheet styles the same root (earlier in the
@@ -2311,6 +2323,103 @@ fn apply_prompt_ui_shims(raw: &str) -> Result<String, &'static str> {
         );
     }
     Ok(src)
+}
+
+/// Per-class Roblox styleable property map, adapted from
+/// roblox-engine-emulator (data/styled-properties.txt & styles/cast.rs).
+fn style_prop_target_for(class: &str, prop: &str) -> Option<&'static str> {
+    use std::sync::OnceLock;
+    const RAW: &str = "\
+AdGui AutoLocalize,SelectionGroup
+BillboardGui AutoLocalize,SelectionGroup
+CanvasGroup Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,GroupColor3,GroupTransparency,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+Frame Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Style,Visible,ZIndex
+GuiBase2d AutoLocalize,SelectionGroup
+GuiButton Active,AnchorPoint,AutoButtonColor,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Modal,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Style,Visible,ZIndex
+GuiLabel Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+GuiMain AutoLocalize,SelectionGroup
+GuiObject Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+ImageButton Active,AnchorPoint,AutoButtonColor,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,HoverImage,HoverImageContent,Image,ImageColor3,ImageContent,ImageRectOffset,ImageRectSize,ImageTransparency,InputSink,Interactable,LayoutOrder,Modal,Position,PressedImage,PressedImageContent,ResampleMode,Rotation,ScaleType,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,SliceCenter,SliceScale,Style,TileSize,Visible,ZIndex
+ImageLabel Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,Image,ImageColor3,ImageContent,ImageRectOffset,ImageRectSize,ImageTransparency,InputSink,Interactable,LayoutOrder,Position,ResampleMode,Rotation,ScaleType,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,SliceCenter,SliceScale,TileSize,Visible,ZIndex
+InputActionLabel Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,FontFace,ImageColor3,ImageTransparency,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,TextColor3,TextSize,TextTransparency,TextWrapped,TextXAlignment,TextYAlignment,Visible,ZIndex
+LayerCollector AutoLocalize,SelectionGroup
+Path2D Closed,Color3,Thickness,Visible,ZIndex
+ScreenGui AutoLocalize,SelectionGroup
+ScrollingFrame Active,AnchorPoint,AutoLocalize,AutomaticCanvasSize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,BottomImage,BottomImageContent,CanvasSize,ClipsDescendants,ElasticBehavior,HorizontalScrollBarInset,InputSink,Interactable,LayoutOrder,MidImage,MidImageContent,Position,Rotation,ScrollBarImageColor3,ScrollBarImageTransparency,ScrollBarThickness,ScrollingDirection,ScrollingEnabled,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,TopImage,TopImageContent,VerticalScrollBarInset,VerticalScrollBarPosition,Visible,ZIndex
+SurfaceGui AutoLocalize,SelectionGroup
+SurfaceGuiBase AutoLocalize,SelectionGroup
+TextBox Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClearTextOnFocus,ClipsDescendants,FontFace,InputSink,Interactable,LayoutOrder,LineHeight,MaxVisibleGraphemes,MultiLine,OpenTypeFeatures,PlaceholderColor3,PlaceholderText,Position,RichText,Rotation,Selectable,SelectionGroup,SelectionOrder,ShowNativeInput,Size,SizeConstraint,Text,TextColor3,TextDirection,TextEditable,TextScaled,TextSize,TextStrokeColor3,TextStrokeTransparency,TextTransparency,TextTruncate,TextWrapped,TextXAlignment,TextYAlignment,Visible,ZIndex
+TextButton Active,AnchorPoint,AutoButtonColor,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,FontFace,InputSink,Interactable,LayoutOrder,LineHeight,MaxVisibleGraphemes,Modal,OpenTypeFeatures,Position,RichText,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Style,Text,TextColor3,TextDirection,TextScaled,TextSize,TextStrokeColor3,TextStrokeTransparency,TextTransparency,TextTruncate,TextWrapped,TextXAlignment,TextYAlignment,Visible,ZIndex
+TextChannelWindow Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+TextLabel Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,FontFace,InputSink,Interactable,LayoutOrder,LineHeight,MaxVisibleGraphemes,OpenTypeFeatures,Position,RichText,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Text,TextColor3,TextDirection,TextScaled,TextSize,TextStrokeColor3,TextStrokeTransparency,TextTransparency,TextTruncate,TextWrapped,TextXAlignment,TextYAlignment,Visible,ZIndex
+UIAspectRatioConstraint AspectRatio,AspectType,DominantAxis
+UIBlur Color,Enabled,Strength,Transparency
+UICorner BottomLeftRadius,BottomRightRadius,CornerRadius,TopLeftRadius,TopRightRadius
+UIFlexItem FlexMode,GrowRatio,ItemLineAlignment,ShrinkRatio
+UIGradient Color,Enabled,Offset,Rotation,Scale,TileMode,Transparency,Type
+UIGridLayout CellPadding,CellSize,FillDirection,FillDirectionMaxCells,HorizontalAlignment,SortOrder,StartCorner,VerticalAlignment
+UIGridStyleLayout FillDirection,HorizontalAlignment,SortOrder,VerticalAlignment
+UIListLayout FillDirection,HorizontalAlignment,HorizontalFlex,ItemLineAlignment,Padding,SortOrder,VerticalAlignment,VerticalFlex,Wraps
+UIPadding PaddingBottom,PaddingLeft,PaddingRight,PaddingTop
+UIPageLayout Animated,Circular,EasingDirection,EasingStyle,FillDirection,GamepadInputEnabled,HorizontalAlignment,Padding,ScrollWheelInputEnabled,SortOrder,TouchInputEnabled,TweenTime,VerticalAlignment
+UIScale Scale
+UIShadow BlurRadius,Color,Enabled,Inset,Mode,Offset,ShowBehindParent,Spread,Transparency,ZIndex
+UISizeConstraint MaxSize,MinSize
+UIStroke ApplyStrokeMode,BorderOffset,BorderStrokePosition,Color,Enabled,LineJoinMode,StrokeSizingMode,Thickness,Transparency,ZIndex
+UITableLayout FillDirection,HorizontalAlignment,SortOrder,VerticalAlignment
+UITextSizeConstraint MaxTextSize,MinTextSize
+VideoDisplay Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,ResampleMode,Rotation,ScaleType,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,TileSize,VideoColor3,VideoRectOffset,VideoRectSize,VideoTransparency,Visible,ZIndex
+VideoFrame Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+ViewportFrame Active,Ambient,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,ImageColor3,ImageTransparency,InputSink,Interactable,LayoutOrder,LightColor,LightDirection,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex";
+    const UNSTYLED: &[(&str, &str)] = &[
+        ("ScrollingFrame", "SelectionGroup"),
+        ("CanvasGroup", "ClipsDescendants"),
+        ("UITableLayout", "FillDirection"),
+    ];
+    const LEGACY: &[(&str, &str)] = &[
+        ("BackgroundColor", "BackgroundColor3"),
+        ("Transparency", "BackgroundTransparency"),
+        ("TextColor", "TextColor3"),
+        ("Font", "FontFace"),
+    ];
+    static TABLE: OnceLock<rustc_hash::FxHashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut m = rustc_hash::FxHashMap::default();
+        for line in RAW.lines() {
+            if let Some((cls, props)) = line.split_once(' ') {
+                let mut list: Vec<&'static str> = props
+                    .split(',')
+                    .filter(|p| !UNSTYLED.contains(&(cls, *p)))
+                    .collect();
+                list.sort_unstable();
+                m.insert(cls, list);
+            }
+        }
+        m
+    });
+    let db = rustudio_core::doc::db();
+    let mut cur = Some(class);
+    let list = loop {
+        let c = cur?;
+        if let Some(l) = table.get(c) {
+            break l;
+        }
+        cur = db.classes.get(c).and_then(|d| d.superclass.as_deref());
+    };
+    if let Ok(idx) = list.binary_search(&prop) {
+        return Some(list[idx]);
+    }
+    let &(_, canon) = LEGACY.iter().find(|&&(old, _)| old == prop)?;
+    if list.binary_search(&canon).is_ok() {
+        // Legacy alias applies when the class actually declares it.
+        let has = rustudio_core::api::get()
+            .and_then(|a| a.lookup(class, prop))
+            .is_some();
+        if has {
+            return Some(canon);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

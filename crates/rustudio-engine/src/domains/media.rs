@@ -1288,10 +1288,20 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
         (Some(Variant::String(a)), Variant::String(b)) => a == b,
         _ => false,
     };
-    store_prop(lua, r, key, v)?;
+    {
+        let mut w = world(lua)?;
+        if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+            i.properties.insert(rbx_dom_weak::ustr(key), v);
+        }
+        w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
+        w.record(RepOp::Prop(r, key.to_string()));
+    }
     if !same {
         validate(lua, r, true)?;
         sync_wire(lua, r)?;
+        let mut w = world(lua)?;
+        w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
+        w.fire(r, &format!("Changed:{key}"), vec![]);
     }
     Ok(())
 }
@@ -1502,8 +1512,16 @@ fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
         let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
         let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
         let mut w = world(lua)?;
+        if now {
+            w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+            w.fire(wire, "Changed:Connected", vec![]);
+        }
         w.fire(s, "WiringChanged", vec![Value::Boolean(now), snv, wv.clone(), tv]);
         w.fire(t, "WiringChanged", vec![Value::Boolean(now), tnv, wv, sv]);
+        if !now {
+            w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+            w.fire(wire, "Changed:Connected", vec![]);
+        }
     }
     Ok(())
 }
@@ -1640,16 +1658,26 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
     refresh(lua, false)?;
     let order = media(lua)?.wire_order.clone();
     let mut out = Vec::new();
-    for w in order {
-        if !connected_now(lua, w)? {
-            continue;
-        }
-        let wd = world(lua)?;
-        let (s, sn, t, tn) = wire_ends(wd.d(), w);
-        if (s == Some(this) && sn == pin) || (t == Some(this) && tn == pin) {
-            out.push(w);
+    let wd = world(lua)?;
+    let d = wd.d();
+    let this_class = class_of(d, this);
+    let (tins, touts) = pins(&this_class);
+    let is_in_pin = tins.contains(&pin.as_str());
+    let is_out_pin = touts.contains(&pin.as_str());
+    if in_dm(d, this) && (is_in_pin || is_out_pin) {
+        for w in order {
+            if !in_dm(d, w) {
+                continue;
+            }
+            let (s, sn, t, tn) = wire_ends(d, w);
+            if (is_out_pin && s == Some(this) && sn == pin)
+                || (is_in_pin && t == Some(this) && tn == pin)
+            {
+                out.push(w);
+            }
         }
     }
+    drop(wd);
     Ok(one(Value::Table(list(lua, out)?)))
 }
 
@@ -1746,14 +1774,16 @@ fn finish_load(lua: &Lua, r: Ref, got: Got) -> mlua::Result<()> {
 }
 
 fn set_playing(lua: &Lua, r: Ref, on: bool) -> mlua::Result<()> {
-    {
+    let was_playing = {
         let mut m = media(lua)?;
         let p = m.players.entry(r).or_default();
+        let prev = p.playing;
         p.playing = on;
         if on && p.reset_next {
             p.reset_next = false;
         }
-    }
+        prev
+    };
     if on {
         // Starting at or past the end goes back to the start.
         let (start, end) = {
@@ -1767,7 +1797,9 @@ fn set_playing(lua: &Lua, r: Ref, on: bool) -> mlua::Result<()> {
             }
         }
     }
-    // Studio fires Changed("IsPlaying") on every Play / Stop.
+    if was_playing == on {
+        return Ok(());
+    }
     let mut w = world(lua)?;
     if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
         i.properties.insert(ustr("IsPlaying"), Variant::Bool(on));
@@ -1803,7 +1835,7 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
         return Ok(one(crate::lua_int(id)));
     }
     set_playing(lua, r, play)?;
-    Ok(MultiValue::new())
+    Ok(one(Value::Nil))
 }
 
 fn cancel(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -1992,24 +2024,36 @@ fn get_curve(lua: &Lua, r: Ref, angle: bool) -> mlua::Result<MultiValue> {
 
 fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     let angle = name == "SetAngleAttenuation";
+    let max_pts = if angle { 180 } else { 400 };
     // Studio takes a non-table silently.
     let Value::Table(t) = arg(args, 1) else { return Ok(MultiValue::new()) };
+    let parse_num = |v: &Value| -> Option<f64> {
+        match v {
+            Value::Number(n) => Some(*n),
+            Value::Integer(i) => Some(*i as f64),
+            Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()),
+            _ => None,
+        }
+    };
     let mut pts: Vec<(f32, f32)> = Vec::new();
     for pair in t.pairs::<Value, Value>() {
         let (k, v) = pair?;
-        let k = crate::ltypes::num(&k)
-            .filter(|_| matches!(k, Value::Number(_) | Value::Integer(_)))
-            .ok_or_else(|| rt_err(format!("{class}:{name}: numeric key expected.")))?;
-        let v = match v {
-            Value::Number(n) => n,
-            Value::Integer(i) => i as f64,
-            _ => return Err(rt_err(format!("{class}:{name}: numeric value expected."))),
+        let k = parse_num(&k).ok_or_else(|| rt_err(format!("{class}:{name}: numeric key expected.")))?;
+        let v = parse_num(&v).ok_or_else(|| rt_err(format!("{class}:{name}: numeric value expected.")))?;
+        let k = if k.is_nan() {
+            0.0f32
+        } else if angle {
+            (k as f32).clamp(0.0, 180.0)
+        } else if k.is_infinite() {
+            if k.is_sign_positive() { f32::MAX } else { 0.0 }
+        } else {
+            (k as f32).clamp(0.0, f32::MAX)
         };
-        let k = if angle { (k as f32).clamp(0.0, 180.0) } else { (k as f32).max(0.0) };
+        let v = if v.is_nan() { 0.0f32 } else { (v as f32).clamp(0.0, 1.0) };
         pts.retain(|p| p.0 != k);
-        pts.push((k, (v as f32).clamp(0.0, 1.0)));
+        pts.push((k, v));
     }
-    if pts.len() > 400 {
+    if pts.len() > max_pts {
         return Err(rt_err(format!("{class}:{name} called with too many points")));
     }
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2563,9 +2607,9 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
                     looped.push(r);
                 }
             } else if p.pos >= play.1 {
-                p.pos = play.1;
+                p.pos = 0.0;
                 p.playing = false;
-                p.reset_next = true;
+                p.reset_next = false;
                 ended.push(r);
             }
         }

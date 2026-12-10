@@ -153,10 +153,43 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 #[derive(Default)]
 struct Paths(HashMap<Ref, Vec<LPath2DControlPoint>>);
 
+fn encode_points(v: &[LPath2DControlPoint]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(v.len() * 48);
+    for p in v {
+        for u in [p.pos, p.left, p.right] {
+            buf.extend_from_slice(&u.x.scale.to_le_bytes());
+            buf.extend_from_slice(&u.x.offset.to_le_bytes());
+            buf.extend_from_slice(&u.y.scale.to_le_bytes());
+            buf.extend_from_slice(&u.y.offset.to_le_bytes());
+        }
+    }
+    buf
+}
+
+fn decode_points(buf: &[u8]) -> Vec<LPath2DControlPoint> {
+    let mut out = Vec::with_capacity(buf.len() / 48);
+    for chunk in buf.chunks_exact(48) {
+        let f = |o: usize| f32::from_le_bytes(chunk[o..o + 4].try_into().unwrap());
+        let i = |o: usize| i32::from_le_bytes(chunk[o..o + 4].try_into().unwrap());
+        out.push(LPath2DControlPoint {
+            pos: LUDim2 { x: LUDim { scale: f(0), offset: i(4) }, y: LUDim { scale: f(8), offset: i(12) } },
+            left: LUDim2 { x: LUDim { scale: f(16), offset: i(20) }, y: LUDim { scale: f(24), offset: i(28) } },
+            right: LUDim2 { x: LUDim { scale: f(32), offset: i(36) }, y: LUDim { scale: f(40), offset: i(44) } },
+        });
+    }
+    out
+}
+
 fn points(lua: &Lua, r: Ref) -> Vec<LPath2DControlPoint> {
-    lua.app_data_ref::<Paths>()
-        .and_then(|p| p.0.get(&r).cloned())
-        .unwrap_or_default()
+    if let Some(v) = lua.app_data_ref::<Paths>().and_then(|p| p.0.get(&r).cloned()) {
+        return v;
+    }
+    if let Ok(w) = world(lua) {
+        if let Some(Variant::BinaryString(b)) = w.d().prop(r, "_Path2DControlPoints") {
+            return decode_points(b.as_ref());
+        }
+    }
+    Vec::new()
 }
 
 fn set_points(lua: &Lua, r: Ref, v: Vec<LPath2DControlPoint>) -> mlua::Result<()> {
@@ -168,8 +201,17 @@ fn set_points(lua: &Lua, r: Ref, v: Vec<LPath2DControlPoint>) -> mlua::Result<()
             right: [p.right.x.scale, p.right.x.offset as f32, p.right.y.scale, p.right.y.offset as f32],
         })
         .collect();
+    let encoded = encode_points(&v);
     if let Some(mut p) = lua.app_data_mut::<Paths>() {
         p.0.insert(r, v);
+    }
+    if let Ok(mut w) = world(lua) {
+        if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+            i.properties.insert(
+                rbx_dom_weak::ustr("_Path2DControlPoints"),
+                Variant::BinaryString(encoded.into()),
+            );
+        }
     }
     {
         let mut sh = crate::gui::share();

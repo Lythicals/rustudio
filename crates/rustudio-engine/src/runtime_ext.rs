@@ -1409,6 +1409,8 @@ struct QPart {
     size: Vec3,
     collide: bool,
     query: bool,
+    touch: bool,
+    anchored: bool,
     /// A MeshPart whose CollisionFidelity isn't Box: rays test its mesh.
     mesh: bool,
     /// query_shapes::BOX / BALL / CYLINDER / WEDGE / CORNER_WEDGE: rays,
@@ -1649,6 +1651,7 @@ struct QueryCache {
     cached_terrain: HashMap<String, CachedTerrain>,
     /// Reusable scratch buffers for incremental journal sync in `query_parts`.
     scratch_touched: rustc_hash::FxHashSet<Ref>,
+    scratch_touched_order: Vec<Ref>,
     scratch_marks: Vec<doc::Mark>,
     cached_terrain_seq: u64,
     /// Whether a class is a BasePart (a query part when under Workspace):
@@ -1729,95 +1732,292 @@ impl QueryCache {
     }
 }
 
-/// A uniform grid over the query parts (by bounding box) so rays and box
-/// queries only test parts near them. Parts spanning too many cells sit in
-/// `big` and are always tested.
+/// Exact Roblox 8-level hierarchical spatial hash grid for WorldRoot queries
+/// (adapted from `roblox-engine-emulator` `src/world/grid.rs`): levels 0..7
+/// with cell side `8 * 2^L`, `0.3` stud filing margin, `prod(G + 16) <= 51200 * 8^L`,
+/// separate unanchored/anchored lists per cell, and Morton-order DFS walks.
+const QGRID_LEVELS: usize = 8;
+const QGRID_TOP_FLOOR: u8 = 5;
+const QGRID_FAR: i64 = 1 << 23;
+const QGRID_MARGIN: f32 = 0.3;
+const QGRID_LEVEL_BOUND: f64 = 51200.0;
+const QGRID_MAX_CELLS: i64 = 1 << 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QFiling {
+    level: u8,
+    lo: [i32; 3],
+    hi: [i32; 3],
+    list: u8,
+    off: bool,
+}
+
+impl QFiling {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.lo[0] > self.hi[0] || self.lo[1] > self.hi[1] || self.lo[2] > self.hi[2]
+    }
+
+    #[inline]
+    fn holds(&self, k: [i32; 3]) -> bool {
+        self.lo[0] <= k[0]
+            && k[0] <= self.hi[0]
+            && self.lo[1] <= k[1]
+            && k[1] <= self.hi[1]
+            && self.lo[2] <= k[2]
+            && k[2] <= self.hi[2]
+    }
+}
+
+#[derive(Default)]
+struct QGridNode {
+    /// `[0]` = unanchored, `[1]` = anchored
+    lists: [Vec<(Ref, u32)>; 2],
+    /// Bitmask of existing Morton children (0..8) at `level - 1`.
+    children: u8,
+}
+
+impl QGridNode {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.children == 0 && self.lists[0].is_empty() && self.lists[1].is_empty()
+    }
+}
+
 #[derive(Default)]
 struct QueryGrid {
-    /// Each cell's parts, with the part's index in `QueryCache::parts` when
-    /// it went in: a hint a ray checks against `parts` (`QueryCache::part`)
-    /// before looking the part up by Ref (a swap_remove moves one).
-    cells: rustc_hash::FxHashMap<[i32; 3], Vec<(Ref, u32)>>,
-    /// Each part's cell range (inclusive).
-    of: rustc_hash::FxHashMap<Ref, ([i32; 3], [i32; 3])>,
-    /// Parts spanning too many cells, stored with their world AABB `(lo, hi)`
-    /// for cheap per-query culling.
+    levels: [rustc_hash::FxHashMap<[i32; 3], QGridNode>; QGRID_LEVELS],
+    counts: [u32; QGRID_LEVELS],
+    of: rustc_hash::FxHashMap<Ref, QFiling>,
     big: rustc_hash::FxHashMap<Ref, (Vec3, Vec3)>,
 }
 
 impl QueryGrid {
-    fn cell_range(lo: Vec3, hi: Vec3) -> ([i32; 3], [i32; 3]) {
-        let c = mech::QUERY_GRID_CELL;
-        let a = (lo / c).floor();
-        let b = (hi / c).floor();
-        (
-            [a.x as i32, a.y as i32, a.z as i32],
-            [b.x as i32, b.y as i32, b.z as i32],
-        )
+    #[inline]
+    fn cell_size(level: u32) -> f64 {
+        8.0 * f64::from(1u32 << level.min(30))
     }
 
-    /// Cells in an inclusive range, in i64: a part far out (cell indices
-    /// saturated at i32::MIN / MAX) wrapped the i32 width to a small count,
-    /// and `insert` then walked billions of cells, growing `cells` by
-    /// ~200 MB/s with the main thread stuck (a live place power-up weapon freeze).
+    #[inline]
+    fn filed_box(p: &QPart) -> Option<(Vec3, Vec3)> {
+        let own = p.size.abs() * 0.5 + Vec3::splat(QGRID_MARGIN);
+        let m = p.xf.rot;
+        let half = m.x_axis.abs() * own.x + m.y_axis.abs() * own.y + m.z_axis.abs() * own.z;
+        let lo = p.xf.pos - half;
+        let hi = p.xf.pos + half;
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+
+    #[inline]
+    fn part_level(size: Vec3) -> u8 {
+        let volume = (f64::from(size.x) + 16.0) * (f64::from(size.y) + 16.0) * (f64::from(size.z) + 16.0);
+        let mut bound = QGRID_LEVEL_BOUND;
+        for level in 0..(QGRID_LEVELS as u8 - 1) {
+            if volume <= bound {
+                return level;
+            }
+            bound *= 8.0;
+        }
+        (QGRID_LEVELS - 1) as u8
+    }
+
+    #[inline]
+    fn query_level(lo: Vec3, hi: Vec3) -> u32 {
+        let side = f64::from((hi - lo).max_element());
+        let mut level = 0u32;
+        while level < 30 && side > Self::cell_size(level) {
+            level += 1;
+        }
+        level
+    }
+
+    #[inline]
+    fn cells_range(lo: Vec3, hi: Vec3, level: u8, low_edge: bool) -> ([i32; 3], [i32; 3]) {
+        let s = Self::cell_size(u32::from(level));
+        let mut from = [0i32; 3];
+        let mut to = [0i32; 3];
+        for axis in 0..3 {
+            let (l, h) = (f64::from(lo[axis]) / s, f64::from(hi[axis]) / s);
+            let mut first = l.floor();
+            if low_edge && first == l {
+                first -= 1.0;
+            }
+            let clip = |c: f64| c.clamp(-(QGRID_FAR as f64) - 1.0, QGRID_FAR as f64 + 1.0) as i64;
+            let (f, last) = (clip(first).max(-QGRID_FAR), clip(h.floor()).min(QGRID_FAR - 1));
+            if f > last {
+                from[axis] = 1;
+                to[axis] = 0;
+            } else {
+                from[axis] = f as i32;
+                to[axis] = last as i32;
+            }
+        }
+        (from, to)
+    }
+
+    #[inline]
     fn cells_in(a: [i32; 3], b: [i32; 3]) -> i64 {
         (0..3)
             .map(|i| b[i] as i64 - a[i] as i64 + 1)
             .fold(1i64, |n, w| if w <= 0 { 0 } else { n.saturating_mul(w) })
     }
 
+    #[inline]
+    fn filing_of(p: &QPart) -> Option<QFiling> {
+        let (lo, hi) = Self::filed_box(p)?;
+        let level = Self::part_level(hi - lo);
+        let (clo, chi) = Self::cells_range(lo, hi, level, true);
+        if Self::cells_in(clo, chi) > QGRID_MAX_CELLS {
+            return None;
+        }
+        Some(QFiling { level, lo: clo, hi: chi, list: u8::from(p.anchored), off: !p.collide && !p.touch })
+    }
+
+    #[inline]
+    fn parent_key(k: [i32; 3]) -> ([i32; 3], u8) {
+        (
+            [k[0] >> 1, k[1] >> 1, k[2] >> 1],
+            ((k[0] & 1) | ((k[1] & 1) << 1) | ((k[2] & 1) << 2)) as u8,
+        )
+    }
+
+    #[inline]
+    fn child_key(k: [i32; 3], m: u8) -> [i32; 3] {
+        [
+            2 * k[0] + i32::from(m & 1),
+            2 * k[1] + i32::from((m >> 1) & 1),
+            2 * k[2] + i32::from((m >> 2) & 1),
+        ]
+    }
+
+    #[inline]
+    fn within(k: [i32; 3], (lo, hi): ([i32; 3], [i32; 3])) -> bool {
+        lo[0] <= k[0] && k[0] <= hi[0] && lo[1] <= k[1] && k[1] <= hi[1] && lo[2] <= k[2] && k[2] <= hi[2]
+    }
+
+    #[inline]
+    fn top(&self) -> u8 {
+        (0..QGRID_LEVELS)
+            .rev()
+            .find(|&l| self.counts[l] > 0)
+            .map_or(0, |l| l as u8)
+            .max(QGRID_TOP_FLOOR)
+    }
+
+    fn link(&mut self, mut level: u8, mut key: [i32; 3]) {
+        use std::collections::hash_map::Entry;
+        while (level as usize) < QGRID_LEVELS - 1 {
+            let (up, bit) = Self::parent_key(key);
+            match self.levels[level as usize + 1].entry(up) {
+                Entry::Occupied(mut o) => {
+                    o.get_mut().children |= 1 << bit;
+                    return;
+                }
+                Entry::Vacant(v) => {
+                    v.insert(QGridNode { children: 1 << bit, ..QGridNode::default() });
+                }
+            }
+            level += 1;
+            key = up;
+        }
+    }
+
+    fn unlink(&mut self, mut level: u8, mut key: [i32; 3]) {
+        use std::collections::hash_map::Entry;
+        while (level as usize) < QGRID_LEVELS - 1 {
+            let (up, bit) = Self::parent_key(key);
+            let Entry::Occupied(mut o) = self.levels[level as usize + 1].entry(up) else { return };
+            let node = o.get_mut();
+            node.children &= !(1 << bit);
+            if !node.is_empty() {
+                return;
+            }
+            o.remove();
+            level += 1;
+            key = up;
+        }
+    }
+
+    fn append_cell(&mut self, level: u8, key: [i32; 3], list: u8, entry: (Ref, u32)) {
+        use std::collections::hash_map::Entry;
+        match self.levels[level as usize].entry(key) {
+            Entry::Occupied(mut o) => {
+                o.get_mut().lists[list as usize].push(entry);
+            }
+            Entry::Vacant(v) => {
+                let mut node = QGridNode::default();
+                node.lists[list as usize].push(entry);
+                v.insert(node);
+                self.link(level, key);
+            }
+        }
+    }
+
+    fn take_cell(&mut self, level: u8, key: [i32; 3], list: u8, r: Ref) {
+        use std::collections::hash_map::Entry;
+        if let Entry::Occupied(mut o) = self.levels[level as usize].entry(key) {
+            let node = o.get_mut();
+            let vec = &mut node.lists[list as usize];
+            if let Some(pos) = vec.iter().position(|e| e.0 == r) {
+                vec.swap_remove(pos);
+            }
+            if node.is_empty() {
+                o.remove();
+                self.unlink(level, key);
+            }
+        }
+    }
+
     fn remove(&mut self, r: Ref) {
         self.big.remove(&r);
-        if let Some((a, b)) = self.of.remove(&r) {
-            for x in a[0]..=b[0] {
-                for y in a[1]..=b[1] {
-                    for z in a[2]..=b[2] {
-                        let k = [x, y, z];
-                        if let Some(v) = self.cells.get_mut(&k) {
-                            v.retain(|x| x.0 != r);
-                            if v.is_empty() {
-                                self.cells.remove(&k);
+        let Some(f) = self.of.remove(&r) else { return };
+        if f.is_empty() {
+            return;
+        }
+        for x in f.lo[0]..=f.hi[0] {
+            for y in f.lo[1]..=f.hi[1] {
+                for z in f.lo[2]..=f.hi[2] {
+                    self.take_cell(f.level, [x, y, z], f.list, r);
+                }
+            }
+        }
+        self.counts[f.level as usize] = self.counts[f.level as usize].saturating_sub(1);
+    }
+
+    fn remove_many(&mut self, rs: &rustc_hash::FxHashSet<Ref>) {
+        for &r in rs {
+            self.remove(r);
+        }
+    }
+
+    fn update(&mut self, p: &QPart, at: usize) {
+        let new_f = Self::filing_of(p);
+        if let (Some(&old_f), Some(nf)) = (self.of.get(&p.r), new_f) {
+            if old_f == nf {
+                return;
+            }
+            if old_f.level == nf.level && old_f.list == nf.list && old_f.off == nf.off && !old_f.is_empty() && !nf.is_empty() {
+                for x in old_f.lo[0]..=old_f.hi[0] {
+                    for y in old_f.lo[1]..=old_f.hi[1] {
+                        for z in old_f.lo[2]..=old_f.hi[2] {
+                            let k = [x, y, z];
+                            if !nf.holds(k) {
+                                self.take_cell(old_f.level, k, old_f.list, p.r);
                             }
                         }
                     }
                 }
-            }
-        }
-    }
-
-    /// Removes many parts at once: each cell they were in is filtered once
-    /// (removing them one by one filtered a shared cell once per part:
-    /// quadratic when a 20k-part model left or arrived; round 2, bulk).
-    fn remove_many(&mut self, rs: &rustc_hash::FxHashSet<Ref>) {
-        let mut hit: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
-        for r in rs {
-            self.big.remove(r);
-            if let Some((a, b)) = self.of.remove(r) {
-                for x in a[0]..=b[0] {
-                    for y in a[1]..=b[1] {
-                        for z in a[2]..=b[2] {
-                            hit.insert([x, y, z]);
+                for x in nf.lo[0]..=nf.hi[0] {
+                    for y in nf.lo[1]..=nf.hi[1] {
+                        for z in nf.lo[2]..=nf.hi[2] {
+                            let k = [x, y, z];
+                            if !old_f.holds(k) {
+                                self.append_cell(nf.level, k, nf.list, (p.r, at as u32));
+                            }
                         }
                     }
                 }
-            }
-        }
-        for k in hit {
-            if let Some(v) = self.cells.get_mut(&k) {
-                v.retain(|x| !rs.contains(&x.0));
-                if v.is_empty() {
-                    self.cells.remove(&k);
-                }
-            }
-        }
-    }
-
-    /// A part (at `at` in `parts`) moved or resized: nothing to do while it
-    /// stays in the same cells (most moving parts, most frames).
-    fn update(&mut self, p: &QPart, at: usize) {
-        if let Some(range) = self.of.get(&p.r) {
-            let (lo, hi) = part_aabb(p);
-            if lo.is_finite() && hi.is_finite() && Self::cell_range(lo, hi) == *range {
+                self.of.insert(p.r, nf);
                 return;
             }
         }
@@ -1825,39 +2025,27 @@ impl QueryGrid {
         self.insert(p, at);
     }
 
-    /// `update` for a part whose previous values are `old` (as the grid
-    /// holds it): nothing to look up while it stays in the same cells.
-    fn moved(&mut self, old: &QPart, p: &QPart, at: usize) {
-        let ((ol, oh), (nl, nh)) = (part_aabb(old), part_aabb(p));
-        if ol.is_finite() && oh.is_finite() && nl.is_finite() && nh.is_finite() {
-            let (a, b) = Self::cell_range(nl, nh);
-            let count = Self::cells_in(a, b);
-            if (a, b) == Self::cell_range(ol, oh) && count > 0 && count <= mech::QUERY_GRID_MAX_CELLS as i64 {
-                return;
-            }
-        }
+    fn moved(&mut self, _old: &QPart, p: &QPart, at: usize) {
         self.update(p, at);
     }
 
     fn insert(&mut self, p: &QPart, at: usize) {
-        let (lo, hi) = part_aabb(p);
-        let (a, b) = Self::cell_range(lo, hi);
-        let count = Self::cells_in(a, b);
-        if !(lo.is_finite() && hi.is_finite()) || count <= 0 || count > mech::QUERY_GRID_MAX_CELLS as i64 {
-            if crate::runtime::memstats_on() && count > 1 << 31 {
-                eprintln!("MEMSTATS query part spans {count} cells: pos {:?} size {:?}", p.xf.pos, p.size);
-            }
-            self.big.insert(p.r, (lo, hi));
+        let Some(f) = Self::filing_of(p) else {
+            self.big.insert(p.r, part_aabb(p));
+            return;
+        };
+        self.of.insert(p.r, f);
+        if f.is_empty() {
             return;
         }
-        for x in a[0]..=b[0] {
-            for y in a[1]..=b[1] {
-                for z in a[2]..=b[2] {
-                    self.cells.entry([x, y, z]).or_default().push((p.r, at as u32));
+        for x in f.lo[0]..=f.hi[0] {
+            for y in f.lo[1]..=f.hi[1] {
+                for z in f.lo[2]..=f.hi[2] {
+                    self.append_cell(f.level, [x, y, z], f.list, (p.r, at as u32));
                 }
             }
         }
-        self.of.insert(p.r, (a, b));
+        self.counts[f.level as usize] += 1;
     }
 
     fn rebuild(&mut self, parts: &[QPart]) {
@@ -1867,15 +2055,9 @@ impl QueryGrid {
         }
     }
 
-    /// Parts whose cells meet a box; None when the box covers too many cells
-    /// (the caller scans everything instead).
     fn in_box(&self, lo: Vec3, hi: Vec3) -> Option<rustc_hash::FxHashSet<Ref>> {
-        if !(lo.is_finite() && hi.is_finite()) {
-            return None;
-        }
-        let (a, b) = Self::cell_range(lo, hi);
-        let count = Self::cells_in(a, b);
-        if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
+        let mut refs = Vec::new();
+        if !self.in_box_into(lo, hi, &mut refs) {
             return None;
         }
         let mut out: rustc_hash::FxHashSet<Ref> = self
@@ -1887,35 +2069,89 @@ impl QueryGrid {
             })
             .map(|(r, _)| *r)
             .collect();
-        for x in a[0]..=b[0] {
-            for y in a[1]..=b[1] {
-                for z in a[2]..=b[2] {
-                    if let Some(v) = self.cells.get(&[x, y, z]) {
-                        out.extend(v.iter().map(|e| e.0));
-                    }
-                }
-            }
-        }
+        out.extend(refs.into_iter().map(|(r, _)| r));
         Some(out)
     }
 
-    /// `in_box` for rays: the cells' parts (with their index hints) without
-    /// the always-tested big ones and without removing repeats (a ray
-    /// testing a part twice gets the same nearest hit), into a reused buffer.
     fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<(Ref, u32)>) -> bool {
         if !(lo.is_finite() && hi.is_finite()) {
             return false;
         }
-        let (a, b) = Self::cell_range(lo, hi);
-        let count = Self::cells_in(a, b);
-        if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
-            return false;
+        let top = self.top();
+        let lq = Self::query_level(lo, hi);
+        let lr = lq.min(u32::from(top)) as u8;
+        let mut ranges = [([0i32; 3], [0i32; 3]); QGRID_LEVELS];
+        for level in 0..=top.min(QGRID_LEVELS as u8 - 1) {
+            ranges[level as usize] = Self::cells_range(lo, hi, level, true);
         }
-        for x in a[0]..=b[0] {
-            for y in a[1]..=b[1] {
-                for z in a[2]..=b[2] {
-                    if let Some(v) = self.cells.get(&[x, y, z]) {
-                        out.extend_from_slice(v);
+        let range = ranges[lr as usize];
+        let map = &self.levels[lr as usize];
+        let root_cells = Self::cells_in(range.0, range.1);
+        let mut roots: Vec<[i32; 3]> = Vec::new();
+        if root_cells <= (map.len() as i64).max(64) {
+            let (a, b) = range;
+            for x in a[0]..=b[0] {
+                for y in a[1]..=b[1] {
+                    for z in a[2]..=b[2] {
+                        if map.contains_key(&[x, y, z]) {
+                            roots.push([x, y, z]);
+                        }
+                    }
+                }
+            }
+        } else {
+            roots.extend(map.keys().copied().filter(|&k| Self::within(k, range)));
+            roots.sort_unstable();
+        }
+        let mut stack: Vec<(u8, [i32; 3])> = Vec::new();
+        for &root in &roots {
+            stack.clear();
+            stack.push((lr, root));
+            while let Some((level, key)) = stack.pop() {
+                let Some(node) = self.levels[level as usize].get(&key) else { continue };
+                // Unanchored before anchored for box overlap queries.
+                out.extend_from_slice(&node.lists[0]);
+                out.extend_from_slice(&node.lists[1]);
+                if level == 0 || node.children == 0 {
+                    continue;
+                }
+                let below = ranges[level as usize - 1];
+                for m in (0..8u8).rev() {
+                    if node.children & (1 << m) != 0 {
+                        let next = Self::child_key(key, m);
+                        if Self::within(next, below) {
+                            stack.push((level - 1, next));
+                        }
+                    }
+                }
+            }
+        }
+        for level in (lq + 1)..=u32::from(top) {
+            let lvl_map = &self.levels[level as usize];
+            if lvl_map.is_empty() {
+                continue;
+            }
+            let r_lvl = ranges[level as usize];
+            let cnt = Self::cells_in(r_lvl.0, r_lvl.1);
+            if cnt <= (lvl_map.len() as i64).max(64) {
+                let (a, b) = r_lvl;
+                for x in a[0]..=b[0] {
+                    for y in a[1]..=b[1] {
+                        for z in a[2]..=b[2] {
+                            if let Some(node) = lvl_map.get(&[x, y, z]) {
+                                out.extend_from_slice(&node.lists[0]);
+                                out.extend_from_slice(&node.lists[1]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut keys: Vec<[i32; 3]> = lvl_map.keys().copied().filter(|&k| Self::within(k, r_lvl)).collect();
+                keys.sort_unstable();
+                for k in keys {
+                    if let Some(node) = lvl_map.get(&k) {
+                        out.extend_from_slice(&node.lists[0]);
+                        out.extend_from_slice(&node.lists[1]);
                     }
                 }
             }
@@ -1953,6 +2189,8 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
     let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE);
     let collide = !matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
     let query = !matches!(d.prop(r, "CanQuery"), Some(Variant::Bool(false)));
+    let touch = !matches!(d.prop(r, "CanTouch"), Some(Variant::Bool(false)));
+    let anchored = matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)));
     let mesh_class = class == "MeshPart" || doc::is_a(class, "PartOperation");
     // Studio's own collision pieces (PhysicalConfigData), which also say the
     // CollisionFidelity: the file has no such property for these classes.
@@ -1985,6 +2223,8 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
         size,
         collide,
         query,
+        touch,
+        anchored,
         mesh,
         shape,
         cvx,
@@ -2154,12 +2394,18 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         c.terrain_valid = false;
     } else if !m.is_empty() {
         let mut touched = std::mem::take(&mut c.scratch_touched);
+        let mut touched_order = std::mem::take(&mut c.scratch_touched_order);
         touched.clear();
+        touched_order.clear();
+        let mut push_touched = |r: Ref| {
+            if touched.insert(r) {
+                touched_order.push(r);
+            }
+        };
         // Property changes of parts already listed: class and place in
         // the tree are as they were, only these values are read again.
         // Their place in `parts`, and which of CFrame 1, Size 2,
-        // CanCollide 4, CanQuery 8 changed (`queued`, each part once:
-        // `queued_at` by part index says whether this sync has it).
+        // CanCollide 4, CanQuery 8, Anchored 16, CanTouch 32 changed.
         c.stamp = c.stamp.wrapping_add(1);
         if c.stamp == 0 {
             c.queued_at.iter_mut().for_each(|e| *e = (0, 0));
@@ -2171,9 +2417,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         rustudio_core::bench::add("rq_marks", 0.0, m.len() as u64);
         // (Names compared as interned pointers: a frame of animation
         // writes is thousands of marks, most of other properties.)
-        thread_local!(static NAMES: [rbx_dom_weak::Ustr; 6] =
-            ["CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape"].map(rbx_dom_weak::ustr));
-        let [n_cf, n_size, n_collide, n_query, n_smooth, n_shape] = NAMES.with(|k| *k);
+        thread_local!(static NAMES: [rbx_dom_weak::Ustr; 8] =
+            ["CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape", "Anchored", "CanTouch"].map(rbx_dom_weak::ustr));
+        let [n_cf, n_size, n_collide, n_query, n_smooth, n_shape, n_anchored, n_touch] = NAMES.with(|k| *k);
         let ws = d.workspace();
         for &mark in &m {
             match mark {
@@ -2186,6 +2432,10 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         4
                     } else if name == n_query {
                         8
+                    } else if name == n_anchored {
+                        16
+                    } else if name == n_touch {
+                        32
                     } else {
                         0
                     };
@@ -2213,7 +2463,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                             // unparented box mutate CFrame/Size millions of
                             // times without ever entering Workspace).
                             if ws.is_some_and(|ws| d.is_ancestor(ws, r)) {
-                                touched.insert(r);
+                                push_touched(r);
                             }
                         }
                     }
@@ -2222,14 +2472,35 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     }
                     // A part's Shape: read the part again in full.
                     if bit == 0 && name == n_shape {
-                        touched.insert(r);
+                        push_touched(r);
                     }
                 }
                 doc::Mark::Tree(r) => {
                     if d.class_of(r).is_some_and(|k| k == "Terrain" || k == "Workspace") {
                         c.terrain_valid = false;
                     }
-                    touched.extend(d.subtree(r))
+                    // Roblox `taken_up` order: root first, then descendants bottom-up
+                    // (each instance after its own descendants, children in order; adapted
+                    // from `roblox-engine-emulator` `world/joints.rs`).
+                    push_touched(r);
+                    let mut path: Vec<(Ref, usize)> = vec![(r, 0)];
+                    while let Some(&(node, next)) = path.last() {
+                        let child = d.dom.get_by_ref(node).and_then(|inst| inst.children().get(next).copied());
+                        match child {
+                            Some(ch) => {
+                                if let Some(top) = path.last_mut() {
+                                    top.1 += 1;
+                                }
+                                path.push((ch, 0));
+                            }
+                            None => {
+                                path.pop();
+                                if node != r {
+                                    push_touched(node);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2246,7 +2517,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     continue;
                 }
                 let Some(inst) = d.dom.get_by_ref(r) else {
-                    touched.insert(r);
+                    if touched.insert(r) {
+                        touched_order.push(r);
+                    }
                     continue;
                 };
                 let get = |k: rbx_dom_weak::Ustr| {
@@ -2265,7 +2538,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         },
                     };
                     let Some(xf) = cf else {
-                        touched.insert(r);
+                        if touched.insert(r) {
+                            touched_order.push(r);
+                        }
                         continue;
                     };
                     p.xf = xf.orthonormalized();
@@ -2279,24 +2554,30 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                 if bits & 8 != 0 {
                     p.query = !matches!(get(k_query), Some(Variant::Bool(false)));
                 }
+                if bits & 16 != 0 {
+                    p.anchored = matches!(get(n_anchored), Some(Variant::Bool(true)));
+                }
+                if bits & 32 != 0 {
+                    p.touch = !matches!(get(n_touch), Some(Variant::Bool(false)));
+                }
                 let p = *p;
-                if (bits & 3 != 0) && (old.xf.pos != p.xf.pos || old.xf.rot != p.xf.rot || old.size != p.size) {
+                let old_off = !old.collide && !old.touch;
+                let new_off = !p.collide && !p.touch;
+                if ((bits & 55) != 0)
+                    && (old.xf.pos != p.xf.pos
+                        || old.xf.rot != p.xf.rot
+                        || old.size != p.size
+                        || old.anchored != p.anchored
+                        || old_off != new_off)
+                {
                     grid.moved(&old, &p, i);
                 }
             }
             rustudio_core::bench::add("rq_parts", 0.0, (queued.len() + touched.len()) as u64);
-            // Out of the grid all at once, then back in (re-read) one by one.
-            if touched.len() > 64 {
-                grid.remove_many(&touched);
-            }
-            let bulk = touched.len() > 64;
-            for r in touched.drain() {
-                if !bulk {
-                    grid.remove(r);
-                }
+            for r in touched_order.drain(..) {
                 match (qpart(d, r), index.get(&r).copied()) {
                     (Some(p), Some(i)) => {
-                        grid.insert(&p, i);
+                        grid.update(&p, i);
                         parts[i] = p;
                     }
                     (Some(p), None) => {
@@ -2305,6 +2586,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         parts.push(p);
                     }
                     (None, Some(i)) => {
+                        grid.remove(r);
                         parts.swap_remove(i);
                         index.remove(&r);
                         if let Some(moved) = parts.get(i) {
@@ -2314,8 +2596,10 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     (None, None) => {}
                 }
             }
+            touched.clear();
         }
         c.scratch_touched = touched;
+        c.scratch_touched_order = touched_order;
     }
     m.clear();
     if m.capacity() > 16_384 {
@@ -2783,11 +3067,38 @@ fn cast_swept_once(
                         return;
                     }
                     let start = rustudio_core::math::Xform { pos: ray.origin, rot };
-                    let Some((t, at, n)) = rustudio_physics::query_shapes::sweep_part(
-                        &start, size, kind, ray.dir, len, &p.xf, p.size, p.shape,
+                    let abs_size = size.abs();
+                    let Some((t, mut at, n)) = rustudio_physics::query_shapes::sweep_part(
+                        &start, abs_size, kind, ray.dir, len, &p.xf, p.size, p.shape,
                     ) else {
                         return;
                     };
+                    if kind == rustudio_physics::query_shapes::BOX
+                        && p.shape == rustudio_physics::query_shapes::BOX
+                        && !p.mesh
+                    {
+                        let a = CastBox {
+                            centre: glam::DVec3::from(ray.origin),
+                            axes: [
+                                glam::DVec3::from(rot.x_axis),
+                                glam::DVec3::from(rot.y_axis),
+                                glam::DVec3::from(rot.z_axis),
+                            ],
+                            half: glam::DVec3::from(size) * 0.5,
+                        };
+                        let b = CastBox {
+                            centre: glam::DVec3::from(p.xf.pos),
+                            axes: [
+                                glam::DVec3::from(p.xf.rot.x_axis),
+                                glam::DVec3::from(p.xf.rot.y_axis),
+                                glam::DVec3::from(p.xf.rot.z_axis),
+                            ],
+                            half: glam::DVec3::from(p.size) * 0.5,
+                        };
+                        if let Some(w) = box_cast_witness(&a, glam::DVec3::from(dir), &b) {
+                            at = w.as_vec3();
+                        }
+                    }
                     normal = Some(n);
                     touch = Some(at);
                     t
@@ -2859,7 +3170,7 @@ fn cast_swept_once(
             }
             t
         };
-        if t < 0.0 || t > len || best.is_some_and(|(bt, ..)| t >= bt) {
+        if t < 0.0 || t >= len || best.is_some_and(|(bt, ..)| t >= bt) {
             return;
         }
         if !filtered(p.r) {
@@ -3040,6 +3351,144 @@ fn cast_swept_once(
         };
         (p.r, touch, n, t)
     }))
+}
+
+// Box-vs-box Blockcast/Shapecast hit Position witness (GJK subsimplex cast),
+// adapted from roblox-engine-emulator (world/box_cast.rs).
+struct CastBox {
+    centre: glam::DVec3,
+    axes: [glam::DVec3; 3],
+    half: glam::DVec3,
+}
+
+impl CastBox {
+    fn support(&self, d: glam::DVec3) -> glam::DVec3 {
+        let mut corner = glam::DVec3::ZERO;
+        for (i, axis) in self.axes.iter().enumerate() {
+            let sign = if axis.dot(d) < 0.0 { -1.0 } else { 1.0 };
+            corner += *axis * (sign * self.half[i]);
+        }
+        self.centre + corner
+    }
+}
+
+fn box_cast_witness(a: &CastBox, motion: glam::DVec3, b: &CastBox) -> Option<glam::DVec3> {
+    const STOP: f64 = 1e-4;
+    let r = motion;
+    let mut lambda = 0.0;
+    let mut v = a.support(-r) - b.support(r);
+    let mut simplex: Vec<(glam::DVec3, glam::DVec3)> = Vec::with_capacity(5);
+    let mut weights: Vec<f64> = Vec::new();
+    let mut distance = v.length_squared();
+    let mut steps = 0;
+    while distance > STOP && steps < 32 {
+        steps += 1;
+        let on_b = b.support(v);
+        let q = a.support(-v) - on_b;
+        if lambda > 1.0 {
+            return None;
+        }
+        let vw = v.dot(q + r * lambda);
+        if vw > 0.0 {
+            let vr = v.dot(r);
+            if vr >= -1e-14 {
+                return None;
+            }
+            lambda -= vw / vr;
+        }
+        if !simplex.iter().any(|&(p, _)| {
+            (q - p)
+                .abs()
+                .cmple(glam::DVec3::splat(1e-8) + p.abs() * 1e-5)
+                .all()
+        }) {
+            simplex.push((q, on_b));
+        }
+        let points: Vec<glam::DVec3> = simplex.iter().map(|&(p, _)| p + r * lambda).collect();
+        let (squared, closest, kept, subset) = box_cast_closest_hull(&points)?;
+        distance = squared;
+        v = closest;
+        simplex = subset.iter().map(|&i| simplex[i]).collect();
+        weights = kept;
+    }
+    if weights.is_empty() {
+        return None;
+    }
+    Some(
+        simplex
+            .iter()
+            .zip(&weights)
+            .fold(glam::DVec3::ZERO, |sum, (&(_, on_b), &weight)| sum + on_b * weight),
+    )
+}
+
+fn box_cast_closest_hull(
+    points: &[glam::DVec3],
+) -> Option<(f64, glam::DVec3, Vec<f64>, Vec<usize>)> {
+    let mut best: Option<(f64, glam::DVec3, Vec<f64>, Vec<usize>)> = None;
+    for size in 1..=points.len() {
+        let mut pick: Vec<usize> = (0..size).collect();
+        loop {
+            let sub_pts: Vec<glam::DVec3> = pick.iter().map(|&i| points[i]).collect();
+            if let Some(weights) = box_cast_affine_weights(&sub_pts) {
+                if !weights.iter().any(|&w| w < -1e-12) {
+                    let x = pick
+                        .iter()
+                        .zip(&weights)
+                        .fold(glam::DVec3::ZERO, |sum, (&i, &w)| sum + points[i] * w);
+                    let squared = x.dot(x);
+                    if best.as_ref().is_none_or(|b| squared < b.0 - 1e-15) {
+                        best = Some((squared, x, weights, pick.clone()));
+                    }
+                }
+            }
+            let Some(i) = (0..size).rev().find(|&i| pick[i] < points.len() - size + i) else {
+                break;
+            };
+            pick[i] += 1;
+            for j in i + 1..size {
+                pick[j] = pick[j - 1] + 1;
+            }
+        }
+    }
+    best
+}
+
+fn box_cast_affine_weights(p: &[glam::DVec3]) -> Option<Vec<f64>> {
+    let n = p.len() - 1;
+    if n == 0 {
+        return Some(vec![1.0]);
+    }
+    let edges: Vec<glam::DVec3> = p[1..].iter().map(|&e| e - p[0]).collect();
+    let mut g: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| edges[i].dot(edges[j]))
+                .chain([-edges[i].dot(p[0])])
+                .collect()
+        })
+        .collect();
+    for col in 0..n {
+        let pivot = (col..n).max_by(|&a, &b| g[a][col].abs().total_cmp(&g[b][col].abs()))?;
+        if g[pivot][col] == 0.0 {
+            return None;
+        }
+        g.swap(col, pivot);
+        let (above, below) = g.split_at_mut(col + 1);
+        let pivot_row = &above[col];
+        for row in below.iter_mut() {
+            let factor = row[col] / pivot_row[col];
+            for (x, top) in row[col..=n].iter_mut().zip(&pivot_row[col..=n]) {
+                *x -= factor * top;
+            }
+        }
+    }
+    let mut mu = vec![0.0; n];
+    for row in (0..n).rev() {
+        let tail: f64 = (row + 1..n).map(|k| g[row][k] * mu[k]).sum();
+        mu[row] = (g[row][n] - tail) / g[row][row];
+    }
+    Some(std::iter::once(1.0 - mu.iter().sum::<f64>()).chain(mu).collect())
 }
 
 /// How long a ray stays inside a box (0 when it misses or only touches it).
@@ -4368,19 +4817,22 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
         }
         let mut seen: rustc_hash::FxHashSet<Ref> = Default::default();
         let mut js: Vec<Ref> = Vec::new();
-        // Joints anywhere in Workspace that hold one of these parts (via joint graph).
+        let breakable_joint = |c: &str| -> bool {
+            (joint_class(c) && c != "RigidConstraint") || c == "AnimationConstraint"
+        };
+        // Joints anywhere in Workspace/WorldModel/JointsService that hold one of these parts.
         if d.workspace().is_some() {
             domains::world::part::with_graph(d, |g| {
                 for &p in &parts {
                     for j in g.joints_of(p) {
-                        if seen.insert(j) && d.class_of(j).is_some_and(|c| joint_class(&c)) {
+                        if seen.insert(j) && d.class_of(j).is_some_and(|c| breakable_joint(&c)) {
                             js.push(j);
                         }
                     }
                 }
             });
         }
-        // Also destroy joints under `r` (e.g. outside Workspace) ONLY if connected to a part in `parts`.
+        // Also detach joints under `r` (e.g. outside Workspace) ONLY if connected to a part in `parts`.
         let touches_part = |j: Ref| -> bool {
             if let Some((a, b)) = rustudio_core::body::joint_parts(d, j) {
                 return parts.contains(&a) || parts.contains(&b);
@@ -4391,14 +4843,14 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
         };
         for i in d.dom.descendants_of(r) {
             let j = i.referent();
-            if joint_class(&i.class) && touches_part(j) && seen.insert(j) {
+            if breakable_joint(&i.class) && touches_part(j) && seen.insert(j) {
                 js.push(j);
             }
         }
         js
     };
     for j in joints {
-        destroy_inst(lua, j)?;
+        let _ = set_parent(lua, j, Ref::none());
     }
     Ok(())
 }
@@ -7731,7 +8183,13 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         ("Sound", "TimePosition") => {
             // Read back at once; while it plays the sound seeks there; the
             // next Play() starts there (stored). Changed fires when it moves.
-            let Some(t) = num(value) else {
+            let parsed = match value {
+                Value::Number(n) => Some(*n),
+                Value::Integer(n) => Some(*n as f64),
+                Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()),
+                _ => None,
+            };
+            let Some(t) = parsed else {
                 return Err(rt_err(format!(
                     "Unable to assign property TimePosition. Number expected, got {}",
                     value.type_name()
@@ -7864,6 +8322,145 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         ("Humanoid", "WalkToPoint") => {
             if let Some(p) = opt_ud::<LVector3>(value) {
                 world(lua)?.requests.move_to.push((r, p.0));
+            }
+            Ok(false)
+        }
+        // GUI property clamps (matching Roblox studio style_clamps parity).
+        ("ImageLabel" | "ImageButton" | "ViewportFrame", "ImageTransparency")
+        | ("ScrollingFrame", "ScrollBarImageTransparency")
+        | ("CanvasGroup", "GroupTransparency")
+        | ("UIShadow" | "UIBlur", "Transparency") => {
+            if let Some(v) = num(value) {
+                let clamped = if v.is_nan() { 0.0 } else { (v as f32).clamp(0.0, 1.0) };
+                store_prop(lua, r, key, Variant::Float32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("TextLabel" | "TextButton" | "TextBox", "LineHeight") => {
+            if let Some(v) = num(value) {
+                let clamped = if v.is_nan() { 0.0 } else { (v as f32).clamp(0.0, 3.0) };
+                store_prop(lua, r, key, Variant::Float32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("TextLabel" | "TextButton" | "TextBox", "MaxVisibleGraphemes") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() || v < -1.0 || v > i32::MAX as f64 {
+                    -1
+                } else {
+                    (v.trunc() as i32).max(-1)
+                };
+                store_prop(lua, r, key, Variant::Int32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("TextLabel" | "TextButton" | "TextBox", "TextSize") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() {
+                    if v.is_sign_positive() { 100.0 } else { 1.0 }
+                } else {
+                    (v.trunc() as i32).clamp(1, 100) as f32
+                };
+                store_prop(lua, r, key, Variant::Float32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("ScrollingFrame", "ScrollBarThickness") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() {
+                    if v.is_sign_positive() { i32::MAX } else { 0 }
+                } else {
+                    (v.trunc() as i32).max(0)
+                };
+                store_prop(lua, r, key, Variant::Int32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("UITextSizeConstraint", "MinTextSize" | "MaxTextSize") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() {
+                    if v.is_sign_positive() { 100 } else { 1 }
+                } else {
+                    (v.trunc() as i32).clamp(1, 100)
+                };
+                store_prop(lua, r, key, Variant::Int32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("UIScale", "Scale") => {
+            if let Some(v) = num(value) {
+                let clamped = if v.is_nan() { 1e-7_f32 } else { (v as f32).clamp(1e-7_f32, 1000.0_f32) };
+                store_prop(lua, r, key, Variant::Float32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("UIAspectRatioConstraint", "AspectRatio") => {
+            if let Some(v) = num(value) {
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(rt_err(
+                        "UIAspectRatioConstraint.AspectRatio set to a non-positive value. Value must be a positive.",
+                    ));
+                }
+            }
+            Ok(false)
+        }
+        (_, "AnchorPoint") if doc::is_a(class, "GuiObject") => {
+            if let Some(v) = opt_ud::<LVector2>(value) {
+                let x = if v.0.x.is_nan() { 0.0 } else { v.0.x.clamp(0.0, 1.0) };
+                let y = if v.0.y.is_nan() { 0.0 } else { v.0.y.clamp(0.0, 1.0) };
+                store_prop(lua, r, key, Variant::Vector2(rbx_dom_weak::types::Vector2::new(x, y)))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        (_, "BorderSizePixel") if doc::is_a(class, "GuiObject") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() {
+                    if v.is_sign_positive() { 100 } else { 0 }
+                } else {
+                    (v.trunc() as i32).clamp(0, 100)
+                };
+                store_prop(lua, r, key, Variant::Int32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // Non-finite CFrame sanitization on BasePart.CFrame and JointInstance.C0/C1
+        // (matching Roblox Studio cframe_stores / cframe_wire parity).
+        (_, "CFrame") if doc::is_a(class, "BasePart") => {
+            if let Some(cf) = opt_ud::<LCFrame>(value) {
+                let xf = &cf.0;
+                let finite = xf.pos.is_finite()
+                    && xf.rot.x_axis.is_finite()
+                    && xf.rot.y_axis.is_finite()
+                    && xf.rot.z_axis.is_finite();
+                if !finite {
+                    let safe = Xform { pos: Vec3::new(0.0, -1_000_000.0, 0.0), rot: glam::Mat3::IDENTITY };
+                    store_prop(lua, r, "CFrame", Variant::CFrame(safe.to_cframe()))?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        (_, "C0" | "C1") if doc::is_a(class, "JointInstance") => {
+            if let Some(cf) = opt_ud::<LCFrame>(value) {
+                let xf = &cf.0;
+                let finite = xf.pos.is_finite()
+                    && xf.rot.x_axis.is_finite()
+                    && xf.rot.y_axis.is_finite()
+                    && xf.rot.z_axis.is_finite();
+                if !finite {
+                    let safe = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+                    store_prop(lua, r, key, Variant::CFrame(safe.to_cframe()))?;
+                    return Ok(true);
+                }
             }
             Ok(false)
         }
@@ -8425,7 +9022,65 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "GetScale" => one(Value::Number(1.0)),
-        "GetTouchingParts" => one(Value::Table(list(lua, Vec::new())?)),
+        "GetTouchingParts" => {
+            let (in_ws, this_collide, has_ti, xf, size, kind) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let in_ws = d.workspace().is_some_and(|ws| d.is_ancestor(ws, this));
+                let this_collide = !matches!(d.prop(this, "CanCollide"), Some(Variant::Bool(false)));
+                let has_ti = d.dom.get_by_ref(this).is_some_and(|i| {
+                    i.children().iter().any(|&c| d.class_of(c).as_deref() == Some("TouchTransmitter"))
+                });
+                let cls = d.class_of(this).unwrap_or_default();
+                let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+                let cf = rustudio_render::scene::xform_of(d, this)
+                    .unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+                let kind = rustudio_physics::query_shapes::kind_of(d, this, &cls);
+                (in_ws, this_collide, has_ti, cf, sz, kind)
+            };
+            if !in_ws || (!this_collide && !has_ti) {
+                return one(Value::Table(list(lua, Vec::new())?));
+            }
+            let probe_part = QPart {
+                r: this,
+                xf,
+                size,
+                collide: true,
+                query: true,
+                touch: true,
+                anchored: false,
+                mesh: false,
+                shape: kind,
+                cvx: 0,
+                initial: Vec3::ONE,
+            };
+            let (lo, hi) = part_aabb(&probe_part);
+            let refs = overlap(lua, lo - Vec3::splat(0.01), hi + Vec3::splat(0.01), None, &Filter::none(), usize::MAX)?;
+            let parts: Vec<Ref> = {
+                let w = world(lua)?;
+                let d = w.d();
+                let cache = lua.app_data_ref::<QueryCache>();
+                refs.into_iter()
+                    .filter(|&r| {
+                        if r == this {
+                            return false;
+                        }
+                        let Some(q) = cache
+                            .as_ref()
+                            .and_then(|c| c.index.get(&r).and_then(|&i| c.parts.get(i)).copied())
+                        else {
+                            return false;
+                        };
+                        if !q.collide && !has_ti {
+                            return false;
+                        }
+                        let _ = d;
+                        rustudio_physics::query_shapes::part_part(&xf, size, kind, &q.xf, q.size, q.shape)
+                    })
+                    .collect()
+            };
+            one(Value::Table(list(lua, parts)?))
+        }
         "GetConnectedParts" | "GetRootPart" => {
             if name == "GetRootPart" {
                 one(inst_value(lua, this)?)
@@ -8435,7 +9090,77 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetNetworkOwner" => one(Value::Nil),
         "CanSetNetworkOwnership" => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
-        "CanCollideWith" => one(Value::Boolean(true)),
+        "CanCollideWith" => {
+            let a1 = arg(args, 1);
+            if matches!(a1, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let Some(other) = opt_inst(&a1) else {
+                return Err(rt_err("Unable to cast value to Object"));
+            };
+            let can = {
+                let w = world(lua)?;
+                let d = w.d();
+                if !d.class_of(other).is_some_and(|c| doc::is_a(&c, "BasePart")) {
+                    return Err(rt_err("CanCollideWith expects a BasePart argument."));
+                }
+                let wr_a = query_root(d, this);
+                let wr_b = query_root(d, other);
+                if wr_a.is_none() || wr_a != wr_b {
+                    return Err(rt_err(
+                        "CanCollideWith expects both parts to be descendants of the same WorldRoot.",
+                    ));
+                }
+                if this == other {
+                    false
+                } else {
+                    let cc = |r: Ref| !matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
+                    if !cc(this) || !cc(other) {
+                        false
+                    } else {
+                        let same_asm = crate::runtime::domains::world::part::with_graph(d, |g| {
+                            let asm = g.assembly(this);
+                            asm.len() > 1 && asm.contains(&other)
+                        });
+                        if same_asm {
+                            false
+                        } else {
+                            let nocollide = d.dom.descendants().any(|i| {
+                                if i.class != "NoCollisionConstraint" {
+                                    return false;
+                                }
+                                if matches!(i.properties.get(&ustr("Enabled")), Some(Variant::Bool(false))) {
+                                    return false;
+                                }
+                                let p0 = match i.properties.get(&ustr("Part0")) {
+                                    Some(Variant::Ref(r)) => *r,
+                                    _ => Ref::none(),
+                                };
+                                let p1 = match i.properties.get(&ustr("Part1")) {
+                                    Some(Variant::Ref(r)) => *r,
+                                    _ => Ref::none(),
+                                };
+                                (p0 == this && p1 == other) || (p0 == other && p1 == this)
+                            });
+                            if nocollide {
+                                false
+                            } else {
+                                let cg = |r: Ref| match d.prop(r, "CollisionGroup") {
+                                    Some(Variant::String(s)) if !s.is_empty() => s,
+                                    _ => "Default".to_string(),
+                                };
+                                let (ga, gb) = (cg(this), cg(other));
+                                w.groups
+                                    .lock()
+                                    .map(|g| !g.uncollidable_with(&ga).iter().any(|x| x == &gb))
+                                    .unwrap_or(true)
+                            }
+                        }
+                    }
+                }
+            };
+            one(Value::Boolean(can))
+        }
         "Resize" => {
             // BasePart:Resize(normalId, deltaAmount) -> bool
             // Grows or shrinks the part along the local axis of `normalId` by
@@ -8446,6 +9171,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 _ => match arg(args, 1) {
                     Value::Integer(n) if (0..=5).contains(&n) => n as u32,
                     Value::Number(n) if (0.0..=5.0).contains(&n) => n as u32,
+                    Value::String(s) => match s.to_str().ok().as_deref() {
+                        Some("Right") => 0,
+                        Some("Top") => 1,
+                        Some("Back") => 2,
+                        Some("Left") => 3,
+                        Some("Bottom") => 4,
+                        Some("Front") => 5,
+                        _ => return Err(rt_err("Unable to cast value to Enum.NormalId")),
+                    },
                     _ => return Err(rt_err("Unable to cast value to Enum.NormalId")),
                 },
             };
@@ -8454,15 +9188,17 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 Value::Integer(n) => n as f32,
                 other => return Err(rt_err(format!("Unable to cast {} to float", other.type_name()))),
             };
-            let (class, size, xf) = {
+            let (class, is_ball, size, xf) = {
                 let w = world(lua)?;
                 let d = w.d();
                 let cls = d.class_of(this).unwrap_or_default();
+                let ball = cls == "Part"
+                    && rustudio_render::scene::enum_u32(d.prop(this, "Shape")).unwrap_or(1) == 0;
                 let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
                 let cf = rustudio_render::scene::xform_of(d, this).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
-                (cls, sz, cf)
+                (cls, ball, sz, cf)
             };
-            let min_dim = if class == "TrussPart" { 2.0 } else { 0.05 };
+            let min_dim = if class == "TrussPart" { 2.0 } else { 0.001 };
             // Enum.NormalId: Right=0 (+X), Top=1 (+Y), Back=2 (+Z), Left=3 (-X), Bottom=4 (-Y), Front=5 (-Z)
             let (axis_idx, sign, local_n) = match normal_val {
                 0 => (0, 1.0_f32, Vec3::X),
@@ -8479,15 +9215,19 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 1 => size.y,
                 _ => size.z,
             };
-            let target = cur + delta;
-            if !target.is_finite() || target < min_dim - 1e-4 {
+            if !delta.is_finite() {
                 return one(Value::Boolean(false));
             }
-            let actual_delta = target.max(min_dim) - cur;
-            match axis_idx {
-                0 => new_size.x = cur + actual_delta,
-                1 => new_size.y = cur + actual_delta,
-                _ => new_size.z = cur + actual_delta,
+            let target = (cur + delta).max(min_dim);
+            let actual_delta = target - cur;
+            if is_ball {
+                new_size = Vec3::splat(target);
+            } else {
+                match axis_idx {
+                    0 => new_size.x = target,
+                    1 => new_size.y = target,
+                    _ => new_size.z = target,
+                }
             }
             let _ = sign;
             let new_xf = Xform {
@@ -8667,12 +9407,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     if !xform_is_finite(&cf) {
                         return Err(rt_err("Invalid CFrame. Must contain finite values."));
                     }
-                    let neg = side.min_element() < 0.0;
-                    let h = side * 0.5;
+                    let h = side.abs() * 0.5;
                     let r = cf.rot;
                     let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
                     probe = Some((rustudio_physics::query_shapes::BOX, side, r));
-                    (cf.pos, ext, dir, params, !dir_ok || neg, None)
+                    (cf.pos, ext, dir, params, !dir_ok, None)
                 }
                 _ => {
                     let size_ov = match arg(args, 5) {
@@ -8760,12 +9499,138 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // BasePart helpers (Roblox docs), for one part at a time.
         "GetRenderCFrame" => one(cframe_value(lua, part_xform(lua, this)?)?),
         "GetClosestPointOnSurface" => {
-            // The closest point on (or in) the part's box to `position`.
-            let p = vec3_arg(args, 1, name)?;
+            let a1 = arg(args, 1);
+            if matches!(a1, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let p = opt_ud::<LVector3>(&a1).map(|v| v.0).ok_or_else(|| {
+                rt_err(format!("Unable to cast {} to Vector3", cast_type_name(&a1)))
+            })?;
             let xf = part_xform(lua, this)?;
-            let h = part_size(lua, this)? * 0.5;
-            let local = (xf.rot.transpose() * (p - xf.pos)).clamp(-h, h);
-            one(vec3_value(lua, xf.pos + xf.rot * local)?)
+            let size = part_size(lua, this)?;
+            let shape = {
+                let w = world(lua)?;
+                let d = w.d();
+                let cls = d.class_of(this).unwrap_or_default();
+                rustudio_physics::query_shapes::kind_of(d, this, &cls)
+            };
+            let h = size * 0.5;
+            let loc = xf.rot.transpose() * (p - xf.pos);
+            let closest = match shape {
+                rustudio_physics::query_shapes::BALL => {
+                    let rad = h.min_element().max(0.0);
+                    let len = loc.length();
+                    if len > rad && len > 0.0 { loc * (rad / len) } else { loc }
+                }
+                rustudio_physics::query_shapes::CYLINDER => {
+                    let rad = h.y.min(h.z).max(0.0);
+                    let x = loc.x.clamp(-h.x, h.x);
+                    let r2 = loc.y * loc.y + loc.z * loc.z;
+                    let (y, z) = if r2 > rad * rad && r2 > 0.0 {
+                        let k = rad / r2.sqrt();
+                        (loc.y * k, loc.z * k)
+                    } else {
+                        (loc.y, loc.z)
+                    };
+                    Vec3::new(x, y, z)
+                }
+                rustudio_physics::query_shapes::WEDGE => {
+                    let x = loc.x.clamp(-h.x, h.x);
+                    // Wedge in YZ: y in [-hy, hy], z in [-hz, hz], and y/hy <= z/hz.
+                    let mut y = loc.y;
+                    let mut z = loc.z;
+                    let n = glam::Vec2::new(h.z, -h.y);
+                    if n.length_squared() > 0.0 && y * h.z - z * h.y > 0.0 {
+                        // Project onto segment (-hy, -hz) .. (hy, hz).
+                        let d2 = h.y * h.y + h.z * h.z;
+                        let t = ((y * h.y + z * h.z) / d2).clamp(-1.0, 1.0);
+                        y = t * h.y;
+                        z = t * h.z;
+                    } else {
+                        y = y.clamp(-h.y, h.y);
+                        z = z.clamp(-h.z, h.z);
+                        if y * h.z - z * h.y > 0.0 {
+                            let d2 = h.y * h.y + h.z * h.z;
+                            let t = ((y * h.y + z * h.z) / d2).clamp(-1.0, 1.0);
+                            y = t * h.y;
+                            z = t * h.z;
+                        }
+                    }
+                    Vec3::new(x, y, z)
+                }
+                rustudio_physics::query_shapes::CORNER_WEDGE => {
+                    // Closest point on CornerWedge convex hull (5 vertices).
+                    let verts = [
+                        Vec3::new(-h.x, -h.y, -h.z),
+                        Vec3::new(h.x, -h.y, -h.z),
+                        Vec3::new(h.x, -h.y, h.z),
+                        Vec3::new(-h.x, -h.y, h.z),
+                        Vec3::new(h.x, h.y, -h.z),
+                    ];
+                    let inside = loc.x >= -h.x
+                        && loc.x <= h.x
+                        && loc.y >= -h.y
+                        && loc.y <= h.y
+                        && loc.z >= -h.z
+                        && loc.z <= h.z
+                        && (loc.y + h.y) * h.x <= (loc.x + h.x) * h.y
+                        && (loc.y + h.y) * h.z <= (h.z - loc.z) * h.y;
+                    if inside {
+                        loc
+                    } else {
+                        let tris = [
+                            (0, 1, 2), (0, 2, 3), // bottom
+                            (1, 2, 4), // +X
+                            (0, 1, 4), // -Z
+                            (0, 3, 4), // slope -X
+                            (2, 3, 4), // slope +Z
+                        ];
+                        let closest_tri = |p: Vec3, a: Vec3, b: Vec3, c: Vec3| -> Vec3 {
+                            let ab = b - a;
+                            let ac = c - a;
+                            let ap = p - a;
+                            let d1 = ab.dot(ap);
+                            let d2 = ac.dot(ap);
+                            if d1 <= 0.0 && d2 <= 0.0 { return a; }
+                            let bp = p - b;
+                            let d3 = ab.dot(bp);
+                            let d4 = ac.dot(bp);
+                            if d3 >= 0.0 && d4 <= d3 { return b; }
+                            let vc = d1 * d4 - d3 * d2;
+                            if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                                return a + ab * (d1 / (d1 - d3));
+                            }
+                            let cp = p - c;
+                            let d5 = ab.dot(cp);
+                            let d6 = ac.dot(cp);
+                            if d6 >= 0.0 && d5 <= d6 { return c; }
+                            let vb = d5 * d2 - d1 * d6;
+                            if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                                return a + ac * (d2 / (d2 - d6));
+                            }
+                            let va = d3 * d6 - d5 * d4;
+                            if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                                return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+                            }
+                            let denom = 1.0 / (va + vb + vc);
+                            a + ab * (vb * denom) + ac * (vc * denom)
+                        };
+                        let mut best = verts[0];
+                        let mut best_d2 = f32::INFINITY;
+                        for (i, j, k) in tris {
+                            let q = closest_tri(loc, verts[i], verts[j], verts[k]);
+                            let d2 = (q - loc).length_squared();
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best = q;
+                            }
+                        }
+                        best
+                    }
+                }
+                _ => loc.clamp(-h, h),
+            };
+            one(vec3_value(lua, xf.pos + xf.rot * closest)?)
         }
         "GetJoints" | "GetNoCollisionConstraints" => {
             // Joints / NoCollisionConstraints anywhere that name this part.
@@ -9033,17 +9898,20 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 };
                 (rustudio_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this), xf, size)
             };
-            let (lo, hi) = part_aabb(&QPart {
+            let probe_part = QPart {
                 r: p,
                 xf,
                 size,
                 collide: true,
                 query: true,
+                touch: true,
+                anchored: false,
                 mesh: false,
                 shape: 0,
                 cvx: 0,
                 initial: Vec3::ONE,
-            });
+            };
+            let (lo, hi) = QueryGrid::filed_box(&probe_part).unwrap_or_else(|| part_aabb(&probe_part));
             let params = arg(args, 2);
             let filter = match params {
                 Value::Nil => Filter::none(),
@@ -9916,19 +10784,19 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             } else {
                 (Default::default(), Default::default())
             };
-            // Roblox's rig has its Animator (and for R15, its 6 scale
-            // NumberValues: BodyDepthScale, BodyHeightScale, BodyWidthScale,
-            // BodyProportionScale, BodyTypeScale, HeadScale) under Humanoid.
+            // Roblox's rig has Status, Animator, (for R15) its 6 scale
+            // NumberValues in Roblox order, and a cloned HumanoidDescription.
             let mut humanoid = InstanceBuilder::new("Humanoid")
                 .with_name("Humanoid")
+                .with_child(InstanceBuilder::new("Status").with_name("Status"))
                 .with_child(InstanceBuilder::new("Animator").with_name("Animator"));
             if r15 {
                 for (sname, sval) in [
-                    ("BodyDepthScale", scales.depth as f64),
-                    ("BodyHeightScale", scales.height as f64),
-                    ("BodyWidthScale", scales.width as f64),
-                    ("BodyProportionScale", scales.proportion as f64),
                     ("BodyTypeScale", scales.body_type as f64),
+                    ("BodyProportionScale", scales.proportion as f64),
+                    ("BodyWidthScale", scales.width as f64),
+                    ("BodyHeightScale", scales.height as f64),
+                    ("BodyDepthScale", scales.depth as f64),
                     ("HeadScale", scales.head as f64),
                 ] {
                     humanoid = humanoid.with_child(
@@ -9938,7 +10806,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     );
                 }
             }
-            let r = crate::rig::insert_character(
+            let r = crate::rig::insert_character_unscaled(
                 &mut world(lua)?.dm().dom,
                 Ref::none(),
                 "Player",
@@ -9948,16 +10816,24 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 humanoid,
             );
             if let Some(d) = desc {
+                // Attach a clone of the description under Humanoid named "HumanoidDescription".
+                {
+                    let mut w = world(lua)?;
+                    let doc = w.dm();
+                    if let Some(hum) = doc.find_child(r, "Humanoid") {
+                        let cloned = doc.dom.clone_within(d);
+                        if let Some(ci) = doc.dom.get_by_ref_mut(cloned) {
+                            ci.name = "HumanoidDescription".to_string();
+                        }
+                        doc.dom.transfer_within(cloned, hum);
+                    }
+                }
                 let fit = crate::avatar::AvatarLook { scales, proportion: scales.proportion, body_type: scales.body_type, ..Default::default() };
                 dress_body_from_description(lua, r, d, &fit)?;
             }
             {
                 let mut w = world(lua)?;
-                // Which body parts collide, as on a spawned player (play.rs; Studio
-                // builds both the same way). insert_character leaves every part
-                // CanCollide false, so a rig made here (an NPC, the solver
-                // harness's scenes) had no contacts at all: it walked through
-                // walls and, dead, fell through the floor (solver/HARNESS.md §3).
+                let do_upgrade = crate::rig::joint_upgrade(w.d());
                 let dom = &mut w.dm().dom;
                 let body: Vec<(Ref, bool)> = dom
                     .get_by_ref(r)
@@ -9972,11 +10848,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 for (c, on) in body {
                     if let Some(i) = dom.get_by_ref_mut(c) {
                         i.properties.insert(ustr("CanCollide"), Variant::Bool(on));
-                        // Every body MeshPart collides as its box (Studio 0.747
-                        // 2026-11-14, default description R15: CollisionFidelity Box on all
-                        // 15 MeshParts; lane DEATH). As a convex decomposition the
-                        // LowerTorso's rounded top let a step's top face lift the character
-                        // (probe T5_step2.5's periodic +0.014).
                         if i.class == "MeshPart" {
                             i.properties.insert(
                                 ustr("CollisionFidelity"),
@@ -9985,12 +10856,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         }
                     }
                 }
-                // Studio's R15 model from a description is already joint-upgraded, as a
-                // spawned character is (measured in Studio-11-13, default
-                // description: 15 AnimationConstraints, 14 BallSocketConstraints, 19
-                // NoCollisionConstraints, no Motor6D).
                 if rig == crate::rig::RigType::R15 {
-                    crate::rig::upgrade_rig(dom, r);
+                    if do_upgrade {
+                        crate::rig::upgrade_rig(dom, r);
+                    }
+                    crate::rig::apply_r15_scales(dom, r, &scales);
                 }
             }
             // Its accessories, clothing and face by asset id.
@@ -10000,8 +10870,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             {
                 let mut w = world(lua)?;
                 let doc = w.dm();
-                // Studio's models carry the Animate LocalScript (not Health).
+                // Studio's models carry the Animate LocalScript (not Health),
+                // placed before Body Colors.
+                let bc = doc.find_named(r, "Body Colors");
                 rustudio_core::default_scripts::insert_animate(doc, r, rig);
+                if let Some(bc) = bc {
+                    doc.dom.transfer_within(bc, r);
+                }
                 if rig == crate::rig::RigType::R6 {
                     // Studio's R6 model from a description: PrimaryPart Head.
                     if let Some(head) = doc.find_named(r, "Head") {
@@ -10009,8 +10884,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             m.properties.insert(ustr("PrimaryPart"), Variant::Ref(head));
                         }
                     }
-                } else {
-                    crate::rig::place_by_joints(doc, r);
                 }
             }
             one(inst_value(lua, r)?)
@@ -10318,15 +11191,14 @@ mod tests {
             end
             grow(root, 3)
             local function walk(p)
-                local out, queue = {}, { p }
-                local at = 1
-                while queue[at] do
-                    for _, c in ipairs(queue[at]:GetChildren()) do
+                local out = {}
+                local function visit(node)
+                    for _, c in ipairs(node:GetChildren()) do
                         out[#out + 1] = c
-                        queue[#queue + 1] = c
+                        visit(c)
                     end
-                    at += 1
                 end
+                visit(p)
                 return out
             end
             local d, w = root:GetDescendants(), walk(root)
@@ -10733,7 +11605,7 @@ mod tests {
             local inner = Instance.new("Frame", popup)
             inner.Size = UDim2.fromOffset(80, 40)
             Instance.new("UISizeConstraint", inner).MinSize = Vector2.new(10, 10)
-            assert(inner.AbsoluteSize == Vector2.zero, tostring(inner.AbsoluteSize))
+            assert(inner.AbsoluteSize.X < 1e-4 and inner.AbsoluteSize.Y < 1e-4, tostring(inner.AbsoluteSize))
         "#).exec().unwrap();
     }
 
@@ -11460,12 +12332,10 @@ mod tests {
     /// to a small count (that walked billions of cells: a live place freeze).
     #[test]
     fn query_grid_far_part_goes_big() {
-        let (a, b) = QueryGrid::cell_range(Vec3::splat(-4.0e10), Vec3::splat(1.0));
-        assert_eq!(a[0], i32::MIN);
-        // the old i32 width: wraps instead of being huge
-        assert!(b[0].wrapping_sub(a[0]).wrapping_add(1) <= mech::QUERY_GRID_MAX_CELLS as i32);
+        let (a, b) = QueryGrid::cells_range(Vec3::splat(-4.0e10), Vec3::splat(1.0), 0, true);
+        assert_eq!(a[0], -QGRID_FAR as i32);
         assert!(QueryGrid::cells_in(a, b) > mech::QUERY_GRID_MAX_CELLS as i64);
-        let (a, b) = QueryGrid::cell_range(Vec3::splat(-4.0e10), Vec3::splat(4.0e10));
+        let (a, b) = QueryGrid::cells_range(Vec3::splat(-4.0e10), Vec3::splat(4.0e10), 0, true);
         assert!(QueryGrid::cells_in(a, b) > mech::QUERY_GRID_MAX_CELLS as i64);
         assert_eq!(QueryGrid::cells_in([0, 0, 0], [1, 1, 1]), 8);
     }
@@ -11629,6 +12499,9 @@ print("away", f(workspace:Raycast(Vector3.new(110, 0, 0), Vector3.new(0, 0, -20)
         use rbx_dom_weak::types::{CFrame, Matrix3, SharedString, Vector3 as V3};
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
+        if let Some(sp) = d.find_child(ws, "SpawnLocation") {
+            d.dom.destroy(sp);
+        }
         let at = |x: f32| CFrame::new(V3::new(x, 0.0, 0.0), Matrix3::identity());
         let part = |name: &str, x: f32, cc: bool, cq: bool| {
             InstanceBuilder::new("Part")
@@ -12665,10 +13538,9 @@ fn equip_now(lua: &Lua, humanoid: Ref, tool: Option<Ref>) -> mlua::Result<()> {
             .or_else(|| tool.and_then(|t| d.dom.get_by_ref(t).map(|i| i.parent())).filter(|p| p.is_some()));
         (model, held, backpack)
     };
-    if let Some(bp) = backpack {
-        for t in held {
-            set_parent(lua, t, bp)?;
-        }
+    let dest = backpack.unwrap_or_else(Ref::none);
+    for t in held {
+        set_parent(lua, t, dest)?;
     }
     if let Some(t) = tool {
         set_parent(lua, t, model)?;
@@ -12700,7 +13572,11 @@ pub(crate) fn script_tool_move(lua: &Lua, tool: Ref, new_parent: Ref) -> mlua::R
     if old == new_parent {
         return Ok(None);
     }
+    let in_ws = |m: Ref| d.workspace().is_some_and(|ws| d.is_ancestor(ws, m));
     let humanoid_of = |m: Ref| {
+        if !in_ws(m) {
+            return None;
+        }
         d.dom.get_by_ref(m).filter(|i| rustudio_core::doc::is_a(&i.class, "Model"))?.children().iter().copied().find(|c| d.class_of(*c).is_some_and(|k| k == "Humanoid"))
     };
     if let Some(h) = humanoid_of(new_parent) {

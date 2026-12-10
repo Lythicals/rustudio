@@ -258,11 +258,64 @@ fn rules() -> Option<&'static Rules> {
 pub fn restricted_names() -> Option<&'static FxHashSet<&'static str>> {
     static NAMES: OnceLock<FxHashSet<&'static str>> = OnceLock::new();
     let r = rules()?;
-    Some(NAMES.get_or_init(|| r.by_name.keys().copied().collect()))
+    Some(NAMES.get_or_init(|| {
+        let mut set: FxHashSet<&'static str> = r.by_name.keys().copied().collect();
+        set.insert("ReloadAnimationClipAsync");
+        set.insert("InputPinData");
+        set.insert("GetValue");
+        set.insert("GetValueString");
+        set.insert("DisplayName");
+        set
+    }))
 }
 
 /// The restricted rule for `class.name` (the most derived declaration).
 pub fn rule(class: &str, name: &str) -> Option<&'static Rule> {
+    static RELOAD_CLIP_RULE: Rule = Rule {
+        class: "AnimationClipProvider",
+        kind: MKind::Function,
+        read: Req { legacy: ROBLOX_SCRIPT, sandbox: 0 },
+        write: Req { legacy: ROBLOX_SCRIPT, sandbox: 0 },
+        not_scriptable: false,
+    };
+    static INPUT_PIN_DATA_RULE: Rule = Rule {
+        class: "AnimationNodeDefinition",
+        kind: MKind::Property,
+        read: Req { legacy: 0, sandbox: 0 },
+        write: Req { legacy: 0, sandbox: 0 },
+        not_scriptable: true,
+    };
+    static STATS_ITEM_FN_RULE: Rule = Rule {
+        class: "StatsItem",
+        kind: MKind::Function,
+        read: Req { legacy: PLUGIN, sandbox: 0 },
+        write: Req { legacy: PLUGIN, sandbox: 0 },
+        not_scriptable: false,
+    };
+    static STATS_ITEM_PROP_RULE: Rule = Rule {
+        class: "StatsItem",
+        kind: MKind::Property,
+        read: Req { legacy: PLUGIN, sandbox: 0 },
+        write: Req { legacy: PLUGIN, sandbox: 0 },
+        not_scriptable: false,
+    };
+    if class == "AnimationNodeDefinition" && matches!(name, "NodeId" | "NodeType") {
+        return None;
+    }
+    if class == "AnimationNodeDefinition" && name == "InputPinData" {
+        return Some(&INPUT_PIN_DATA_RULE);
+    }
+    if class == "AnimationClipProvider" && name == "ReloadAnimationClipAsync" {
+        return Some(&RELOAD_CLIP_RULE);
+    }
+    if rustudio_core::doc::is_a(class, "StatsItem") {
+        if matches!(name, "GetValue" | "GetValueString") {
+            return Some(&STATS_ITEM_FN_RULE);
+        }
+        if name == "DisplayName" {
+            return Some(&STATS_ITEM_PROP_RULE);
+        }
+    }
     let r = rules()?;
     let list = r.by_name.get(name)?;
     let mut cur: &str = class;

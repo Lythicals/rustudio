@@ -578,11 +578,16 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
                     Some(rbx_dom_weak::types::Variant::String(s)) => s.clone(),
                     _ => String::new(),
                 };
-                let size = match d.prop(p, "Size") {
+                let raw_size = match d.prop(p, "Size") {
                     Some(rbx_dom_weak::types::Variant::Float32(n)) => n,
                     Some(rbx_dom_weak::types::Variant::Float64(n)) => n as f32,
                     Some(rbx_dom_weak::types::Variant::Int32(n)) => n as f32,
-                    _ => 16.0,
+                    _ => 20.0,
+                };
+                let size = if !raw_size.is_finite() || raw_size < 1.0 {
+                    1.0
+                } else {
+                    raw_size.min(100.0)
                 };
                 let width = match d.prop(p, "Width") {
                     Some(rbx_dom_weak::types::Variant::Float32(n)) => n,
