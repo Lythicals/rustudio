@@ -229,7 +229,10 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
             && matches!(
                 key,
                 "Position" | "Orientation" | "Rotation" | "BrickColor" | "AssemblyLinearVelocity" | "Velocity"
-            ));
+            ))
+        || (doc::is_a(c, "GuiObject")
+            && (matches!(key, "BackgroundColor" | "BorderColor")
+                || (key == "TextColor" && matches!(c, "TextLabel" | "TextButton" | "TextBox"))));
     let prop = prop_desc(c, key).map(|(canon, dt, _)| PropInfo {
         canon: ustr(canon),
         enum_name: match &dt {
@@ -830,8 +833,7 @@ unsafe fn push_variant_direct(
                 true
             }
             Variant::Color3uint8(c) => {
-                let unit = 1.0f32 / 255.0;
-                color3_push(l, LColor3([f32::from(c.r) * unit, f32::from(c.g) * unit, f32::from(c.b) * unit]));
+                color3_push(l, LColor3([f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0]));
                 true
             }
             Variant::Vector2(v) => {

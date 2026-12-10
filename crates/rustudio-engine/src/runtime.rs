@@ -4081,6 +4081,29 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
             _ => {}
         }
     }
+    if doc::is_a(class, "GuiObject") {
+        let color3_prop = match key {
+            "BackgroundColor" => Some("BackgroundColor3"),
+            "BorderColor" => Some("BorderColor3"),
+            "TextColor" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => Some("TextColor3"),
+            _ => None,
+        };
+        if let Some(c3_key) = color3_prop {
+            let stored = world(lua)?.d().prop(r, c3_key);
+            let rgb = match stored {
+                Some(Variant::Color3(c)) => [c.r, c.g, c.b],
+                Some(Variant::Color3uint8(c)) => [
+                    f32::from(c.r) / 255.0,
+                    f32::from(c.g) / 255.0,
+                    f32::from(c.b) / 255.0,
+                ],
+                _ => [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0],
+            };
+            return Ok(Some(Value::UserData(
+                lua.create_userdata(LBrickColor(nearest_brick_f32(rgb)))?,
+            )));
+        }
+    }
     Ok(None)
 }
 
@@ -5884,6 +5907,25 @@ fn newindex_routed(
         );
         store_prop(lua, r, "Color", Variant::BrickColor(b.0))?;
         return store_prop(lua, r, "Color3", Variant::Color3(c3));
+    }
+    if doc::is_a(class, "GuiObject") {
+        let color3_prop = match key {
+            "BackgroundColor" => Some("BackgroundColor3"),
+            "BorderColor" => Some("BorderColor3"),
+            "TextColor" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => Some("TextColor3"),
+            _ => None,
+        };
+        if let Some(c3_key) = color3_prop {
+            let b = opt_ud::<LBrickColor>(&value)
+                .ok_or_else(|| bad_assign(key, "BrickColor", &value))?;
+            let u = b.0.to_color3uint8();
+            let c3 = rbx_dom_weak::types::Color3::new(
+                u.r as f32 / 255.0,
+                u.g as f32 / 255.0,
+                u.b as f32 / 255.0,
+            );
+            return store_prop(lua, r, c3_key, Variant::Color3(c3));
+        }
     }
     if rt.prop.is_some_and(|p| p.hidden) && !security::internal(lua) {
         return Err(not_member(lua, r, class, key));
