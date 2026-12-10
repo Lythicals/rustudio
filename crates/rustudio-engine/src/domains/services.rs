@@ -3964,9 +3964,9 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 let args = w.now[i].2.clone();
                 w.now.insert(i, (rs, svc_sim, args, seq));
             } else if let Some(i) = w.events.iter().position(|e| e.0 == rs && e.1 == post_sim) {
-                let (seq, depth) = (w.events[i].3, w.events[i].4);
+                let (seq, depth, order) = (w.events[i].3, w.events[i].4, w.events[i].5);
                 let args = w.events[i].2.clone();
-                w.events.insert(i, (rs, svc_sim, args, seq, depth));
+                w.events.insert(i, (rs, svc_sim, args, seq, depth, order));
             }
         }
     }

@@ -192,9 +192,9 @@ pub struct World {
     /// Simulated one-way network latency in seconds (Player:GetNetworkPing()).
     pub network_ping: f64,
     /// Signal fires waiting to be dispatched: (instance, event, args, last
-    /// connection id at fire time, deferred re-entrancy depth). Handlers
-    /// connected later don't get it.
-    events: Vec<(Ref, SigName, Vec<Value>, u64, u32)>,
+    /// connection id at fire time, deferred re-entrancy depth, `queue_order`
+    /// stamp). Handlers connected later don't get it.
+    events: Vec<(Ref, SigName, Vec<Value>, u64, u32, u64)>,
     /// Fires whose handlers run before the triggering engine call returns
     /// (Workspace.SignalBehavior Immediate): see `signal_timing`.
     now: Vec<(Ref, SigName, Vec<Value>, u64)>,
@@ -217,6 +217,10 @@ pub struct World {
     /// Re-entrancy depth fires made now get (set while a deferred event's
     /// handlers run).
     defer_depth: u32,
+    /// Last stamp given to a deferred fire (`events`) or a task.defer thread
+    /// (`Sched::deferred`): a resumption point runs both in this one order,
+    /// as Roblox's single deferred queue does.
+    queue_order: u64,
     /// Id of the newest connection / waiter.
     conn_seq: u64,
     /// Instances were reparented, created or destroyed.
@@ -578,7 +582,8 @@ enum ChildWaitTimeout {
 struct Sched {
     timers: Vec<Timer>,
     ready: VecDeque<Timer>,
-    deferred: VecDeque<(Thread, Vec<Value>)>,
+    /// task.defer threads: (thread, args, `World::queue_order` stamp).
+    deferred: VecDeque<(Thread, Vec<Value>, u64)>,
     step: u64,
     /// WaitForChild calls still waiting (`ChildWait::id`).
     child_waits: HashSet<u64>,
@@ -631,15 +636,15 @@ impl Sched {
     fn count_queued(&self) -> rustc_hash::FxHashMap<usize, u32> {
         let mut out = rustc_hash::FxHashMap::default();
         let threads = self.timers.iter().chain(self.ready.iter()).map(|t| &t.thread);
-        for th in threads.chain(self.deferred.iter().map(|(t, _)| t)) {
+        for th in threads.chain(self.deferred.iter().map(|(t, ..)| t)) {
             *out.entry(th.to_pointer() as usize).or_default() += 1;
         }
         out
     }
 
-    fn defer(&mut self, th: Thread, args: Vec<Value>) {
+    fn defer(&mut self, th: Thread, args: Vec<Value>, order: u64) {
         self.note_queued(&th);
-        self.deferred.push_back((th, args));
+        self.deferred.push_back((th, args, order));
     }
 
     fn pop_ready(&mut self) -> Option<Timer> {
@@ -648,9 +653,9 @@ impl Sched {
         Some(t)
     }
 
-    fn take_deferred(&mut self) -> Vec<(Thread, Vec<Value>)> {
-        let out: Vec<(Thread, Vec<Value>)> = self.deferred.drain(..).collect();
-        for (th, _) in &out {
+    fn take_deferred(&mut self) -> Vec<(Thread, Vec<Value>, u64)> {
+        let out: Vec<(Thread, Vec<Value>, u64)> = self.deferred.drain(..).collect();
+        for (th, ..) in &out {
             self.note_unqueued(th);
         }
         out
@@ -662,7 +667,7 @@ impl Sched {
         }
         #[cfg(test)]
         self.scans.set(self.scans.get() + 1);
-        if self.deferred.iter().any(|(t, _)| t == th) {
+        if self.deferred.iter().any(|(t, ..)| t == th) {
             return Some("deferred");
         }
         for t in self.timers.iter().chain(self.ready.iter()) {
@@ -1140,6 +1145,7 @@ impl World {
             events: Vec::new(),
             now: Vec::new(),
             defer_depth: 0,
+            queue_order: 0,
             conn_seq: 0,
             structure_changed: false,
             destroyed: HashSet::new(),
@@ -1332,10 +1338,17 @@ impl World {
             }
         }
         if self.signal_mode.defers(name, &args) {
-            self.events.push((r, uname, args, seq, self.defer_depth));
+            let order = self.next_queue_order();
+            self.events.push((r, uname, args, seq, self.defer_depth, order));
         } else {
             self.now.push((r, uname, args, seq));
         }
+    }
+
+    /// The next `queue_order` stamp.
+    pub(crate) fn next_queue_order(&mut self) -> u64 {
+        self.queue_order += 1;
+        self.queue_order
     }
 
     /// Queues a native frame hook right behind the frame event `after`, in
@@ -1344,7 +1357,8 @@ impl World {
     pub fn queue_hook(&mut self, r: Ref, after: &str, hook: &str, dt: Value) {
         let uhook = SigName::new(hook);
         if self.signal_mode.defers(after, &[]) {
-            self.events.push((r, uhook, vec![dt], self.conn_seq, self.defer_depth));
+            let order = self.next_queue_order();
+            self.events.push((r, uhook, vec![dt], self.conn_seq, self.defer_depth, order));
         } else {
             self.now.push((r, uhook, vec![dt], self.conn_seq));
         }
@@ -5963,7 +5977,7 @@ fn retain_scheduled(lua: &Lua, mut keep: impl FnMut(&Thread) -> bool) {
     };
     timers.retain(|t| keep(&t.thread));
     ready.retain(|t| keep(&t.thread));
-    deferred.retain(|(th, _)| keep(th));
+    deferred.retain(|(th, ..)| keep(th));
     if let Some(mut s) = lua.app_data_mut::<Sched>() {
         timers.append(&mut s.timers);
         ready.append(&mut s.ready);
@@ -9206,7 +9220,8 @@ impl Runtime {
                     "Cannot call task.defer on a thread that is already '{st}' in the task library"
                 )));
             }
-            sched(lua)?.defer(th.clone(), it.collect());
+            let order = world(lua)?.next_queue_order();
+            sched(lua)?.defer(th.clone(), it.collect(), order);
             Ok(th)
         })?;
         task.set("defer", crate::cmeta::wrap_named(lua, "defer", task_defer)?)?;
@@ -9242,7 +9257,7 @@ impl Runtime {
                 let before = s.timers.len() + s.ready.len() + s.deferred.len();
                 s.timers.retain(|t| t.thread != th || t.child_wait.is_some());
                 s.ready.retain(|t| t.thread != th || t.child_wait.is_some());
-                s.deferred.retain(|(t, _)| *t != th);
+                s.deferred.retain(|(t, ..)| *t != th);
                 for _ in s.timers.len() + s.ready.len() + s.deferred.len()..before {
                     s.note_unqueued(&th);
                 }
@@ -9397,7 +9412,8 @@ impl Runtime {
                 }
                 w.note_listener(inst.0, false);
                 if let Some(vals) = pending {
-                    w.events.push((inst.0, uname, vals, id, 0));
+                    let order = w.next_queue_order();
+                    w.events.push((inst.0, uname, vals, id, 0, order));
                 }
                 Ok(())
             })?;
@@ -9513,7 +9529,8 @@ impl Runtime {
                     w.note_touch_interest(inst.0, &name);
                     w.note_listener(inst.0, true);
                     for vals in pending {
-                        w.events.push((inst.0, uname.clone(), vals, id, 0));
+                        let order = w.next_queue_order();
+                        w.events.push((inst.0, uname.clone(), vals, id, 0, order));
                     }
                 }
                 Ok(LConn {
@@ -11406,22 +11423,18 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     }
                 }
             }
-            let deferred: Vec<(Thread, Vec<Value>)> = sched(lua)
-                .map(|mut s| s.take_deferred())
-                .unwrap_or_default();
             // Fires made outside any script call (engine steps, input) that
             // the place runs immediately: run them first, at this point.
             {
                 let _sc = rustudio_core::bench::scope("dis_immediate");
                 signal_timing::flush_immediate(lua);
             }
-            let events: Vec<(Ref, SigName, Vec<Value>, u64, u32)> = lua
-                .app_data_mut::<World>()
-                .map(|mut w| std::mem::take(&mut w.events))
-                .unwrap_or_default();
-            // Threads the immediate fires just deferred (a handler's
-            // task.defer) run in this cycle too, as Roblox drains its
-            // deferred queue before the invocation point ends.
+            // Both queues are read after that flush, so a thread its handlers
+            // deferred keeps its place ahead of an event they queued later.
+            let (deferred, events) = self.take_queued();
+            // Scripts the immediate fires queued to start run in this cycle
+            // too, as Roblox drains its deferred queue before the invocation
+            // point ends.
             let more = || {
                 sched(lua).is_ok_and(|s| !s.deferred.is_empty())
                     || lua.app_data_ref::<World>().is_some_and(|w| !w.to_start.is_empty())
@@ -11438,25 +11451,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 }
                 return;
             }
-            let _sc = rustudio_core::bench::scope("dis_events");
-            rustudio_core::bench::add("count: dis_events_n", events.len() as f64, 1);
-            for (r, name, args, seq, depth) in events {
-                if name.as_str().starts_with('\0') {
-                    domains::anim::run_hook(lua, name.as_str(), &args);
-                    continue;
-                }
-                signal_timing::deliver_deferred(lua, r, name, args, seq, depth);
-            }
-            drop(_sc);
-            let _sc = rustudio_core::bench::scope("dis_deferred");
-            for (th, args) in deferred {
-                crate::script_profiler::with_entry(
-                    crate::script_profiler::EntryKind::Deferred,
-                    || (None, None),
-                    || resume_thread_timed(lua, &th, args),
-                );
-            }
-            drop(_sc);
+            self.run_queued(deferred, events);
         }
         if max_rounds >= mech::MAX_DISPATCH_ROUNDS {
             if let Some(mut w) = lua.app_data_mut::<World>() {
@@ -11468,21 +11463,61 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
     }
 
-    /// Fires an event and immediately delivers its deferred listeners before
-    /// draining any remaining deferred threads/events (used for Heartbeat).
-    pub fn fire_event_now_then_dispatch(&self, r: Ref, name: &str, args: Vec<Value>) {
-        self.fire(r, name, args);
-        let events: Vec<(Ref, SigName, Vec<Value>, u64, u32)> = self
+    /// The task.defer threads and deferred fires queued now.
+    #[allow(clippy::type_complexity)]
+    fn take_queued(&self) -> (Vec<(Thread, Vec<Value>, u64)>, Vec<(Ref, SigName, Vec<Value>, u64, u32, u64)>) {
+        let deferred = sched(&self.lua).map(|mut s| s.take_deferred()).unwrap_or_default();
+        let events = self
             .lua
             .app_data_mut::<World>()
             .map(|mut w| std::mem::take(&mut w.events))
             .unwrap_or_default();
-        for (er, ename, eargs, seq, depth) in events {
-            if ename.as_str().starts_with('\0') {
-                domains::anim::run_hook(&self.lua, ename.as_str(), &eargs);
+        (deferred, events)
+    }
+
+    /// Resumes task.defer threads and runs deferred fires as one queue, in
+    /// the order they were queued: Studio 0.750 runs task.defer then a
+    /// deferred Fire as thread, handler, and Fire then task.defer as
+    /// handler, thread.
+    fn run_queued(&self, deferred: Vec<(Thread, Vec<Value>, u64)>, events: Vec<(Ref, SigName, Vec<Value>, u64, u32, u64)>) {
+        let lua = &self.lua;
+        let resume_deferred = |th: Thread, args: Vec<Value>| {
+            crate::script_profiler::with_entry(
+                crate::script_profiler::EntryKind::Deferred,
+                || (None, None),
+                || resume_thread_timed(lua, &th, args),
+            );
+        };
+        let mut deferred = deferred.into_iter().peekable();
+        let _sc = rustudio_core::bench::scope("dis_events");
+        rustudio_core::bench::add("count: dis_events_n", events.len() as f64, 1);
+        for (r, name, args, seq, depth, order) in events {
+            while let Some((th, args, _)) = deferred.next_if(|d| d.2 < order) {
+                resume_deferred(th, args);
+            }
+            if name.as_str().starts_with('\0') {
+                domains::anim::run_hook(lua, name.as_str(), &args);
                 continue;
             }
-            signal_timing::deliver_deferred(&self.lua, er, ename, eargs, seq, depth);
+            signal_timing::deliver_deferred(lua, r, name, args, seq, depth);
+        }
+        drop(_sc);
+        let _sc = rustudio_core::bench::scope("dis_deferred");
+        for (th, args, _) in deferred {
+            resume_deferred(th, args);
+        }
+    }
+
+    /// Fires an event and immediately delivers its deferred listeners before
+    /// draining any remaining deferred threads/events (used for Heartbeat).
+    /// Threads and fires queued before it (a step's last dispatch round can
+    /// leave some) still go first, in queue order.
+    pub fn fire_event_now_then_dispatch(&self, r: Ref, name: &str, args: Vec<Value>) {
+        self.fire(r, name, args);
+        // (An immediate fire is in `now`, which dispatch runs.)
+        if self.lua.app_data_ref::<World>().is_some_and(|w| !w.events.is_empty()) {
+            let (deferred, events) = self.take_queued();
+            self.run_queued(deferred, events);
         }
         self.dispatch();
     }
@@ -14324,6 +14359,96 @@ mod tests {
         }
         assert!(rt.world_mut().is_some_and(|w| w.orphans.is_empty()), "the destroyed parts were freed");
         assert_eq!(sizes(), before);
+    }
+
+    /// With Deferred SignalBehavior, task.defer threads and deferred event
+    /// handlers resume in the order they were queued, as Roblox's single
+    /// deferred queue does (Studio 0.750, server Script with Fire deferred:
+    /// task.defer then Fire logs defer, event; Fire then task.defer logs
+    /// event, defer). #147 ran every queued event before any thread.
+    #[test]
+    fn deferred_events_and_task_defer_resume_in_queue_order() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.signal_mode = signal_timing::SignalMode::Deferred;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            log = {}
+            local be = Instance.new("BindableEvent")
+            be.Event:Connect(function(n) table.insert(log, "event" .. n) end)
+            task.defer(function() table.insert(log, "defer1") end)
+            be:Fire(1)
+            be:Fire(2)
+            task.defer(function() table.insert(log, "defer2") end)
+            local p = Instance.new("Part")
+            p.Changed:Connect(function() table.insert(log, "changed") end)
+            p.Name = "x"
+            task.defer(function() table.insert(log, "defer3") end)
+            table.insert(log, "sync")
+        "#).exec().unwrap();
+        rt.dispatch();
+        let log: String = rt.lua.load("return table.concat(log, ',')").eval().unwrap();
+        assert_eq!(log, "sync,defer1,event1,event2,defer2,changed,defer3");
+    }
+
+    /// Play fires Heartbeat with `fire_event_now_then_dispatch` after a
+    /// step that can leave a task.defer thread and a deferred fire queued;
+    /// they still resume first, in the order they were queued.
+    #[test]
+    fn heartbeat_resumes_after_earlier_deferred_work_in_queue_order() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.signal_mode = signal_timing::SignalMode::Deferred;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            log = {}
+            game:GetService("RunService").Heartbeat:Connect(function() table.insert(log, "heartbeat") end)
+            local be = Instance.new("BindableEvent")
+            be.Event:Connect(function() table.insert(log, "event") end)
+            task.defer(function() table.insert(log, "defer") end)
+            be:Fire()
+        "#).exec().unwrap();
+        let rs = rt.world_mut().and_then(|w| w.d().find_child(w.d().dom.root_ref(), "RunService")).unwrap();
+        rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(1.0 / 60.0)]);
+        let log: String = rt.lua.load("return table.concat(log, ',')").eval().unwrap();
+        assert_eq!(log, "defer,event,heartbeat");
+    }
+
+    /// With AncestryDeferred, an immediate handler run at a resumption point
+    /// can task.defer a thread and then queue an ancestry event: the thread
+    /// was queued first, so it resumes first.
+    #[test]
+    fn a_thread_deferred_by_an_immediate_handler_resumes_before_its_later_event() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.signal_mode = signal_timing::SignalMode::AncestryDeferred;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            log = {}
+            local be = Instance.new("BindableEvent")
+            be.Parent = workspace
+            local f = Instance.new("Folder")
+            f.AncestryChanged:Connect(function() table.insert(log, "ancestry") end)
+            be.Event:Connect(function()
+                task.defer(function() table.insert(log, "defer") end)
+                f.Parent = workspace
+            end)
+        "#).exec().unwrap();
+        rt.dispatch();
+        let be = rt
+            .world_mut()
+            .and_then(|w| {
+                let ws = w.d().find_child(w.d().dom.root_ref(), "Workspace")?;
+                w.d().find_child(ws, "BindableEvent")
+            })
+            .unwrap();
+        rt.fire(be, "Event", vec![]);
+        rt.dispatch();
+        let log: String = rt.lua.load("return table.concat(log, ',')").eval().unwrap();
+        assert_eq!(log, "defer,ancestry");
     }
 }
 
