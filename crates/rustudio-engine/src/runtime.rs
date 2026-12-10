@@ -229,6 +229,11 @@ pub struct World {
     pub died: Vec<Ref>,
     /// Players that asked for a new character (Player:LoadCharacter).
     pub load_character: Vec<Ref>,
+    /// `Player:Kick` requests `(player_ref, message)` from this VM's scripts.
+    /// Per VM, so a kick from a stopping session (e.g. `PlayerRemoving` ->
+    /// session end -> `Kick`) or a parallel test VM can never leak into
+    /// another session.
+    pub kicks: Vec<(Option<Ref>, String)>,
     /// KeyCode names held down (UserInputService:IsKeyDown).
     pub keys_down: HashSet<String>,
     /// Enum.CoreGuiType names turned off by StarterGui:SetCoreGuiEnabled.
@@ -955,6 +960,7 @@ impl World {
             velocity_requests: Vec::new(),
             died: Vec::new(),
             load_character: Vec::new(),
+            kicks: Vec::new(),
             keys_down: HashSet::new(),
             core_gui_off: HashSet::new(),
             topbar_off: false,
