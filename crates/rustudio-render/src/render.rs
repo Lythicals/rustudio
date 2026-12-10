@@ -4394,6 +4394,16 @@ struct CullScratch {
     raw: Vec<InstanceRaw>,
     shadow_opaque: Vec<((usize, usize), InstanceRaw, f32)>,
     shadow_cutout: Vec<((usize, usize), InstanceRaw, f32)>,
+    /// Generation key `(items_generation, static_gen, mesh_gen, per_frame.len())`
+    /// for `per_frame_bounds`.
+    per_frame_key: (u64, u64, u64, usize),
+    /// Flat bounding-sphere cache of `per_frame` items:
+    /// `(ref, center, radius, flags)` where `flags`: bit 0 = shadow caster, bit 1 = skinned mesh.
+    per_frame_bounds: Vec<(Ref, Vec3, f32, u8)>,
+    /// Generation key `(items_generation, static_gen, mesh_gen, dyn_occluders.len())`
+    /// for `dyn_occ_boxes`.
+    dyn_occ_key: (u64, u64, u64, usize),
+    dyn_occ_boxes: Vec<crate::occlusion::OccluderBox>,
 }
 
 impl Renderer {
@@ -7673,6 +7683,8 @@ impl Renderer {
         std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
         std::mem::swap(&mut self.st, &mut scene.st);
         std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
+        self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
+        self.cull_scratch.dyn_occ_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
     }
 
     /// Restores the Main window's render target and 3D scene after rendering `slot`.
@@ -7690,6 +7702,8 @@ impl Renderer {
                 std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
                 std::mem::swap(&mut self.st, &mut scene.st);
                 std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
+                self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
+                self.cull_scratch.dyn_occ_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
             }
         }
     }
@@ -8093,33 +8107,37 @@ impl Renderer {
 
         if !off.occlusion {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
-            let mut dyn_occluders: Vec<crate::occlusion::OccluderBox> = Vec::new();
-            for r in &self.dyn_occluders {
-                let Some(item) = self.items.get(r) else { continue };
-                for d in &item.draws {
-                    if !shows(d) || pass_of(d) != Some(Pass::Opaque) || d.alpha < 0.999 {
-                        continue;
-                    }
-                    let mslot = mesh_slot(d);
-                    let Some(m) = self.meshes.get(mslot) else { continue };
-                    if m.storage || m.cull == Some(false) {
-                        continue;
-                    }
-                    let Some((olo, ohi)) = m.occluder else { continue };
-                    let raw = to_raw(d, item.bias);
-                    if !raw_is_solid_occluder(&raw) {
-                        continue;
-                    }
-                    if let Some(ob) = crate::occlusion::OccluderBox::from_part(
-                        u32::MAX,
-                        raw.r0,
-                        raw.r1,
-                        raw.r2,
-                        [raw.size[0], raw.size[1], raw.size[2]],
-                        olo,
-                        ohi,
-                    ) {
-                        dyn_occluders.push(ob);
+            let dyn_key = (self.items_generation, self.static_gen, self.mesh_gen, self.dyn_occluders.len());
+            if self.cull_scratch.dyn_occ_key != dyn_key {
+                self.cull_scratch.dyn_occ_key = dyn_key;
+                self.cull_scratch.dyn_occ_boxes.clear();
+                for r in &self.dyn_occluders {
+                    let Some(item) = self.items.get(r) else { continue };
+                    for d in &item.draws {
+                        if !shows(d) || pass_of(d) != Some(Pass::Opaque) || d.alpha < 0.999 {
+                            continue;
+                        }
+                        let mslot = mesh_slot(d);
+                        let Some(m) = self.meshes.get(mslot) else { continue };
+                        if m.storage || m.cull == Some(false) {
+                            continue;
+                        }
+                        let Some((olo, ohi)) = m.occluder else { continue };
+                        let raw = to_raw(d, item.bias);
+                        if !raw_is_solid_occluder(&raw) {
+                            continue;
+                        }
+                        if let Some(ob) = crate::occlusion::OccluderBox::from_part(
+                            u32::MAX,
+                            raw.r0,
+                            raw.r1,
+                            raw.r2,
+                            [raw.size[0], raw.size[1], raw.size[2]],
+                            olo,
+                            ohi,
+                        ) {
+                            self.cull_scratch.dyn_occ_boxes.push(ob);
+                        }
                     }
                 }
             }
@@ -8132,7 +8150,7 @@ impl Renderer {
                 &self.st.occluders,
                 &self.st.occluder_cells,
                 |slot| st_raw.get(slot as usize).is_some_and(raw_is_solid_occluder),
-                &dyn_occluders,
+                &self.cull_scratch.dyn_occ_boxes,
             );
         } else {
             self.occlusion.build(vp_rel, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
@@ -8301,8 +8319,50 @@ impl Renderer {
         // Terrain water's whole box is in view (its pieces may all be culled):
         // the frame still takes the water path, as with the water drawn whole.
         let mut water_seen = false;
-        for r in &self.per_frame {
-            let Some(item) = self.items.get(r) else {
+        let pf_key = (self.items_generation, self.static_gen, self.mesh_gen, self.per_frame.len());
+        if scratch.per_frame_key != pf_key {
+            scratch.per_frame_key = pf_key;
+            scratch.per_frame_bounds.clear();
+            scratch.per_frame_bounds.reserve(self.per_frame.len());
+            for &r in &self.per_frame {
+                let Some(item) = self.items.get(&r) else { continue };
+                let mut center = Vec3::ZERO;
+                let mut radius = -1.0f32;
+                let mut flags = 0u8;
+                for d in &item.draws {
+                    if !shows(d) {
+                        continue;
+                    }
+                    let dr = radius_of(d);
+                    if radius < 0.0 {
+                        center = d.xf.pos;
+                        radius = dr;
+                    } else {
+                        radius = radius.max((d.xf.pos - center).length() + dr);
+                    }
+                    let pass = pass_of(d);
+                    if d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
+                        flags |= 1;
+                        if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
+                            flags |= 2;
+                        }
+                    }
+                }
+                if radius >= 0.0 {
+                    scratch.per_frame_bounds.push((r, center, radius, flags));
+                }
+            }
+        }
+        for &(r, b_center, b_rad, b_flags) in &scratch.per_frame_bounds {
+            let in_view = sphere_visible_rel(&planes, cam, b_center, b_rad);
+            let dist = (b_center - cam).length();
+            if !in_view || dist - b_rad > draw_distance || b_rad < lod_k * (dist - b_rad).max(0.0) {
+                if (b_flags & 2) == 0 && !(any_shadow && (b_flags & 1) != 0 && casts_into(b_center, b_rad)) {
+                    stats.lod_skipped += usize::from(in_view);
+                    continue;
+                }
+            }
+            let Some(item) = self.items.get(&r) else {
                 continue;
             };
             let solid_host = item.draws.first().is_none_or(|h| {
@@ -10813,20 +10873,18 @@ impl Renderer {
             }
             return;
         };
-        let same_place = item.draws.len() == draws.len()
+        let same_bounds = item.draws.len() == draws.len()
+            && item.draws.iter().zip(&draws).all(|(a, b)| near_xf(&a.xf, &b.xf) && a.size == b.size);
+        let same_place = same_bounds
             && item.draws.iter().zip(&draws).all(|(a, b)| {
-                near_xf(&a.xf, &b.xf)
-                    && a.size == b.size
-                    && pass_of(a) == pass_of(b)
-                    && draw_key(a) == draw_key(b)
-                    && shows(a) == shows(b)
+                pass_of(a) == pass_of(b) && draw_key(a) == draw_key(b) && shows(a) == shows(b)
             });
         if !same_place {
             push_caster_spheres(dynamic_caster_dirty, &item.draws);
             push_caster_spheres(dynamic_caster_dirty, &draws);
         }
         item.draws = draws;
-        update_item_slots(r, item, st, per_frame, same_place, static_ok);
+        update_item_slots(r, item, st, per_frame, same_place, same_bounds, static_ok);
         if matches!(item.state, ItemState::Static(_)) || !has_dyn_occ {
             dyn_occluders.remove(&r);
         } else {
@@ -10870,7 +10928,7 @@ impl Renderer {
             same_place &= !moved_draw;
             draw.xf = xf;
         }
-        update_item_slots(r, item, &mut self.st, &mut self.per_frame, same_place, true);
+        update_item_slots(r, item, &mut self.st, &mut self.per_frame, same_place, same_place, true);
         if !matches!(item.state, ItemState::Static(_))
             && item.draws.iter().any(|d| {
                 shows(d)
@@ -11194,6 +11252,7 @@ fn update_item_slots(
     st: &mut StaticLayout,
     per_frame: &mut RefSet,
     same_place: bool,
+    same_bounds: bool,
     static_ok: bool,
 ) {
     match &item.state {
@@ -11211,19 +11270,28 @@ fn update_item_slots(
                 }
             }
         }
+        // Mesh/texture/material finished loading on a stationary part: re-join
+        // its static cell as Pending rather than demoting to Dynamic for DYNAMIC_SETTLE_S.
+        ItemState::Static(_) if same_bounds && static_ok => {
+            st.hide(item);
+            st.leave(r, item);
+            item.state = ItemState::Pending;
+            st.join(r, item);
+            per_frame.insert(r);
+        }
         ItemState::Static(_) => {
             st.hide(item);
             st.leave(r, item);
             item.state = ItemState::Dynamic;
             per_frame.insert(r);
         }
-        ItemState::Pending if !same_place => {
+        ItemState::Pending if !same_bounds || !static_ok => {
             st.leave(r, item);
             item.state = ItemState::Dynamic;
         }
         _ => {}
     }
-    if !same_place {
+    if !same_bounds {
         item.moved = Instant::now();
     }
 }

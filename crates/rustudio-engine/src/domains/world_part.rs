@@ -329,31 +329,48 @@ fn build(d: &Document) -> Graph {
     let mut g = Graph::default();
     let mut kinds: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, u8> = Default::default();
     let mut edges: Vec<(Ref, Ref)> = Vec::new();
-    // Scan every WorldRoot (Workspace, WorldModels) and JointsService in the DataModel.
-    for inst in d.dom.descendants() {
+    let ws = d.workspace();
+    // Iterative DFS tracking the active WorldRoot (Workspace, WorldModel, or
+    // JointsService -> Workspace) so we skip parent-chain walks and avoid
+    // stamping parts outside any WorldRoot (e.g. CorePackages / ServerStorage).
+    let mut stack: Vec<(Ref, Option<Ref>)> = Vec::with_capacity(256);
+    stack.push((d.dom.root_ref(), None));
+    while let Some((r, active_wr)) = stack.pop() {
+        let Some(inst) = d.dom.get_by_ref(r) else { continue };
         let class = inst.class;
-        let kind = *kinds.entry(class).or_insert_with(|| kind_of(class.as_str()));
-        let r = inst.referent();
-        if kind == 1 {
-            g.next_stamp += 1;
-            g.part_stamp.insert(r, g.next_stamp);
+        let cstr = class.as_str();
+        if active_wr.is_none() && cstr == "CorePackages" {
             continue;
         }
-        if kind < 2 {
-            continue;
+        let next_wr = if cstr == "Workspace" || cstr == "WorldModel" {
+            Some(r)
+        } else if cstr == "JointsService" {
+            ws
+        } else {
+            active_wr
+        };
+        if let Some(wr) = active_wr {
+            let kind = *kinds.entry(class).or_insert_with(|| kind_of(cstr));
+            if kind == 1 {
+                g.next_stamp += 1;
+                g.part_stamp.insert(r, g.next_stamp);
+            } else if kind >= 2 {
+                let rec = joint_rec(d, wr, r, kind, cstr);
+                g.next_stamp += 1;
+                g.joint_stamp.insert(r, g.next_stamp);
+                if let Some((a, b)) = rec.edge {
+                    g.best.entry(a).or_insert(r);
+                    g.best.entry(b).or_insert(r);
+                    edges.push((a, b));
+                }
+                g.add_rec(r, rec);
+            }
         }
-        let Some(wr) = joint_world_root(d, r) else { continue };
-        let rec = joint_rec(d, wr, r, kind, class.as_str());
-        g.next_stamp += 1;
-        g.joint_stamp.insert(r, g.next_stamp);
-        if let Some((a, b)) = rec.edge {
-            g.best.entry(a).or_insert(r);
-            g.best.entry(b).or_insert(r);
-            edges.push((a, b));
+        let children = inst.children();
+        for &c in children.iter().rev() {
+            stack.push((c, next_wr));
         }
-        g.add_rec(r, rec);
     }
-    // Union-find over the rigid edges. Parts no rigid joint names are
     // single-part assemblies: the lookups' fallback, so they get no entry.
     let mut parts: Vec<Ref> = Vec::new();
     let mut idx: HashMap<Ref, usize> = HashMap::new();

@@ -6995,7 +6995,7 @@ impl Game {
                         part_touches.extend([(a, b, true), (a, b, false)]);
                     }
                 }
-                client_only.extend(part_touches[start_idx..].iter().map(|&(_, b, _)| b)
+                client_only.extend(part_touches[start_idx..].iter().flat_map(|&(a, b, _)| [a, b])
                     .filter(|&r| self.doc.dom.get_by_ref(r).is_none()));
                 ch.touching = now.iter().map(|&(_, b)| b).collect();
                 ch.touching.extend(ch.dynamic.floor_part.filter(|r| {
