@@ -2,7 +2,7 @@
 //! pure User.fromId/fromString; no private identity was allocated live.
 use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DomainUser {
+pub(crate) struct DomainUser {
     id: i64,
     kind: u8,
     domain: u64,

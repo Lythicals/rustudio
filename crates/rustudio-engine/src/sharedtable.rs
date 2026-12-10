@@ -7,9 +7,8 @@
 //! table of named C functions (new, clone, cloneAndFreeze, isFrozen, size,
 //! clear, increment, update).
 //!
-//! rustudio runs every script (and every Actor) of a side in one Luau
-//! state, so a SharedTable is shared across Actors by reference; the
-//! SharedTableRegistry (library.luau) hands out the same object by name.
+//! Each VM has a weak userdata cache. The contents and named registry
+//! live in one native store per side; no Luau value crosses a thread.
 //!
 //! Estimated (no Studio row): keys must be strings or numbers; functions,
 //! threads and coroutines are refused as values; a plain table stored in a
@@ -19,11 +18,17 @@
 
 use crate::cmeta::LOCATED;
 use mlua::{AnyUserData, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
+#[path = "shared_store.rs"]
+mod store;
+#[path = "shared_origin.rs"]
+mod origin;
+pub(crate) use origin::prune as prune_originals;
+pub(crate) use store::{Handle, Realm};
+use store::{Element, Key};
+use crate::runtime::{export, import, Xfer};
 
-/// The elements live in a plain Lua table only Rust can reach; frozen =
-/// that table is read-only.
 pub struct LSharedTable {
-    t: Table,
+    handle: Handle,
 }
 
 fn err(msg: String) -> mlua::Error {
@@ -40,10 +45,10 @@ fn type_name(v: &Value) -> String {
 }
 
 /// Argument `n` as a SharedTable's element table.
-fn arg(v: &Value, n: usize) -> mlua::Result<Table> {
+fn arg(v: &Value, n: usize) -> mlua::Result<Handle> {
     if let Value::UserData(u) = v {
         if let Ok(s) = u.borrow::<LSharedTable>() {
-            return Ok(s.t.clone());
+            return Ok(s.handle.clone());
         }
     }
     let what = if v.is_nil() { "missing" } else { "invalid" };
@@ -51,66 +56,87 @@ fn arg(v: &Value, n: usize) -> mlua::Result<Table> {
     Err(err(format!("{LOCATED}{what} argument #{n} (SharedTable expected{got})")))
 }
 
-fn check_key(k: &Value) -> mlua::Result<()> {
+fn key(k: &Value) -> mlua::Result<Key> {
+    let number = |n: f64| if n.is_nan() { Err(err(format!("{LOCATED}table index is NaN"))) }
+        else { Ok(Key::Number(if n == 0.0 { 0 } else { n.to_bits() })) };
     match k {
-        Value::String(_) | Value::Integer(_) | Value::Number(_) => Ok(()),
+        Value::String(s) => Ok(Key::String(s.as_bytes().to_vec())),
+        Value::Integer(n) => number(*n as f64),
+        Value::Number(n) => number(*n),
         other => Err(err(format!("{LOCATED}invalid argument #2 (string or number expected, got {})", type_name(other)))),
     }
 }
 
 /// A value as stored: tables become SharedTables, functions and threads
 /// are refused.
-fn store_value(lua: &Lua, v: Value) -> mlua::Result<Value> {
+pub(crate) fn handle(v: &Value) -> Option<Handle> {
+    v.as_userdata()?.borrow::<LSharedTable>().ok().map(|s| s.handle.clone())
+}
+
+fn realm(lua: &Lua) -> Realm {
+    lua.app_data_ref::<Realm>().expect("SharedTable realm installed").clone()
+}
+
+fn store_value(lua: &Lua, v: Value, visited: &mut std::collections::HashMap<usize, Handle>) -> mlua::Result<Option<Element>> {
     match v {
-        Value::Table(t) => Ok(Value::UserData(from_table(lua, &t)?)),
+        Value::Nil => Ok(None),
+        Value::Table(t) => Ok(Some(Element::Child(from_table(lua, &t, visited)?.id))),
         Value::Function(_) | Value::Thread(_) => {
             Err(err(format!("{LOCATED}SharedTable cannot hold a {} value", v.type_name())))
         }
-        other => Ok(other),
+        other => match handle(&other) {
+            Some(h) => Ok(Some(Element::Child(h.id))),
+            None if matches!(other, Value::UserData(_) | Value::Buffer(_)) => Ok(Some(Element::Origin(origin::Origin::store(lua, other)))),
+            None => match export(&other)? {
+                Xfer::Nil => Ok(Some(Element::Origin(origin::Origin::store(lua, other)))),
+                value => Ok(Some(Element::Value(value))),
+            },
+        }
     }
 }
 
-fn set(lua: &Lua, t: &Table, k: Value, v: Value) -> mlua::Result<()> {
-    check_key(&k)?;
-    if t.is_readonly() {
-        return Err(err(format!("{LOCATED}attempt to modify a readonly table")));
-    }
-    let v = if v.is_nil() { v } else { store_value(lua, v)? };
-    t.raw_set(k, v)
+fn located(s: &str) -> mlua::Error { err(format!("{LOCATED}{s}")) }
+
+fn set(lua: &Lua, t: &Handle, k: Value, v: Value) -> mlua::Result<()> {
+    let k = key(&k)?;
+    let v = store_value(lua, v, &mut Default::default())?;
+    realm(lua).lock().set(t.id, k, v).map_err(located)
 }
 
-fn make(lua: &Lua, t: Table) -> mlua::Result<AnyUserData> {
-    lua.create_userdata(LSharedTable { t })
+pub(crate) fn wrap(lua: &Lua, handle: Handle) -> mlua::Result<AnyUserData> {
+    let cache: Table = lua.named_registry_value("rs_shared_proxies")?;
+    if let Some(ud) = cache.raw_get::<Option<AnyUserData>>(handle.id)? { return Ok(ud); }
+    let id = handle.id;
+    let ud = lua.create_userdata(LSharedTable { handle })?;
+    cache.raw_set(id, ud.clone())?;
+    Ok(ud)
 }
 
-fn from_table(lua: &Lua, src: &Table) -> mlua::Result<AnyUserData> {
-    let t = lua.create_table()?;
+fn from_table(lua: &Lua, src: &Table, visited: &mut std::collections::HashMap<usize, Handle>) -> mlua::Result<Handle> {
+    let ptr = src.to_pointer() as usize;
+    if let Some(h) = visited.get(&ptr) { return Ok(h.clone()); }
+    let realm = realm(lua);
+    let t = realm.lock().new_table();
+    visited.insert(ptr, t.clone());
     for pair in src.pairs::<Value, Value>() {
         let (k, v) = pair?;
-        set(lua, &t, k, v)?;
+        let k = key(&k)?;
+        let v = store_value(lua, v, visited)?;
+        realm.lock().set(t.id, k, v).map_err(located)?;
     }
-    make(lua, t)
+    Ok(t)
 }
 
-/// A copy; `deep` copies nested SharedTables too, `freeze` freezes the
-/// copy (and, deep, its nested copies).
-fn copy(lua: &Lua, src: &Table, deep: bool, freeze: bool) -> mlua::Result<AnyUserData> {
-    let t = lua.create_table()?;
-    for pair in src.pairs::<Value, Value>() {
-        let (k, mut v) = pair?;
-        if deep {
-            if let Value::UserData(u) = &v {
-                if let Ok(inner) = u.borrow::<LSharedTable>().map(|s| s.t.clone()) {
-                    v = Value::UserData(copy(lua, &inner, true, freeze)?);
-                }
-            }
+fn load(lua: &Lua, value: Option<Element>) -> mlua::Result<Value> {
+    match value {
+        Some(Element::Value(x)) => import(lua, &x, &Some),
+        Some(Element::Origin(x)) => x.load(lua),
+        Some(Element::Child(id)) => {
+            let h = realm(lua).lock().handle(id);
+            Ok(Value::UserData(wrap(lua, h)?))
         }
-        t.raw_set(k, v)?;
+        None => Ok(Value::Nil),
     }
-    if freeze {
-        t.set_readonly(true);
-    }
-    make(lua, t)
 }
 
 impl UserData for LSharedTable {
@@ -122,8 +148,13 @@ impl UserData for LSharedTable {
         // A snapshot, as Studio iterates a consistent view.
         m.add_meta_method(MetaMethod::Iter, |lua, s, ()| {
             let mut items = Vec::new();
-            for pair in s.t.pairs::<Value, Value>() {
-                items.push(pair?);
+            let entries = realm(lua).lock().entries(s.handle.id);
+            for (k, v) in entries {
+                let k = match k {
+                    Key::Number(n) => Value::Number(f64::from_bits(n)),
+                    Key::String(b) => Value::String(lua.create_string(b)?),
+                };
+                items.push((k, load(lua, Some(v))?));
             }
             let mut i = 0usize;
             let next = lua.create_function_mut(move |_, _: mlua::MultiValue| {
@@ -142,51 +173,53 @@ impl UserData for LSharedTable {
 /// The `SharedTable` global (dtmeta's constructor pass names, wraps and
 /// freezes it).
 pub fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
+    origin::install(lua);
+    if lua.app_data_ref::<Realm>().is_none() { lua.set_app_data(Realm::default()); }
+    let cache = lua.create_table()?;
+    let mt = lua.create_table()?;
+    mt.raw_set("__mode", "v")?;
+    cache.set_metatable(Some(mt))?;
+    lua.set_named_registry_value("rs_shared_proxies", cache)?;
+    g.set("__rs_get_shared", lua.create_function(|lua, name: mlua::LuaString| {
+        let h = realm(lua).lock().get_named(name.as_bytes().to_vec());
+        wrap(lua, h)
+    })?)?;
+    g.set("__rs_set_shared", lua.create_function(|lua, (name, value): (mlua::LuaString, Value)| {
+        let id = if value.is_nil() { None } else { Some(arg(&value, 2)?.id) };
+        realm(lua).lock().set_named(name.as_bytes().to_vec(), id);
+        Ok(())
+    })?)?;
     let st = lua.create_table()?;
     st.set(
         "new",
         lua.create_function(|lua, a: mlua::Variadic<Value>| match a.first() {
-            None | Some(Value::Nil) => make(lua, lua.create_table()?),
-            Some(Value::Table(t)) => from_table(lua, t),
+            None | Some(Value::Nil) => wrap(lua, realm(lua).lock().new_table()),
+            Some(Value::Table(t)) => wrap(lua, from_table(lua, t, &mut Default::default())?),
             Some(other) => Err(err(format!("{LOCATED}invalid argument #1 (table expected, got {})", type_name(other)))),
         })?,
     )?;
     st.set(
         "clone",
-        lua.create_function(|lua, (s, deep): (Value, Option<bool>)| copy(lua, &arg(&s, 1)?, deep.unwrap_or(false), false))?,
+        lua.create_function(|lua, (s, deep): (Value, Option<bool>)| wrap(lua, realm(lua).lock().copy(arg(&s, 1)?.id, deep.unwrap_or(false), false)))?,
     )?;
     st.set(
         "cloneAndFreeze",
-        lua.create_function(|lua, (s, deep): (Value, Option<bool>)| copy(lua, &arg(&s, 1)?, deep.unwrap_or(false), true))?,
+        lua.create_function(|lua, (s, deep): (Value, Option<bool>)| wrap(lua, realm(lua).lock().copy(arg(&s, 1)?.id, deep.unwrap_or(false), true)))?,
     )?;
-    st.set("isFrozen", lua.create_function(|_, s: Value| Ok(arg(&s, 1)?.is_readonly()))?)?;
+    st.set("isFrozen", lua.create_function(|lua, s: Value| Ok(realm(lua).lock().frozen(arg(&s, 1)?.id)))?)?;
     st.set(
         "size",
-        lua.create_function(|_, s: Value| {
-            let t = arg(&s, 1)?;
-            let mut n = 0i64;
-            for pair in t.pairs::<Value, Value>() {
-                pair?;
-                n += 1;
-            }
-            Ok(n)
-        })?,
+        lua.create_function(|lua, s: Value| Ok(realm(lua).lock().size(arg(&s, 1)?.id)))?,
     )?;
     st.set(
         "clear",
-        lua.create_function(|_, s: Value| {
-            let t = arg(&s, 1)?;
-            if t.is_readonly() {
-                return Err(err(format!("{LOCATED}attempt to modify a readonly table")));
-            }
-            t.clear()
-        })?,
+        lua.create_function(|lua, s: Value| realm(lua).lock().clear(arg(&s, 1)?.id).map_err(located))?,
     )?;
     st.set(
         "increment",
         lua.create_function(|lua, (s, k, d): (Value, Value, Value)| {
             let t = arg(&s, 1)?;
-            check_key(&k)?;
+            let k = key(&k)?;
             let delta = match d {
                 Value::Integer(i) => i as f64,
                 Value::Number(n) => n,
@@ -194,13 +227,17 @@ pub fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
                     return Err(err(format!("{LOCATED}invalid argument #3 (number expected, got {})", type_name(&other))))
                 }
             };
-            let old = match t.raw_get::<Value>(k.clone())? {
-                Value::Nil => 0.0,
-                Value::Integer(i) => i as f64,
-                Value::Number(n) => n,
-                other => return Err(err(format!("{LOCATED}SharedTable.increment: value is a {}, not a number", type_name(&other)))),
+            let realm = realm(lua);
+            let mut store = realm.lock();
+            let old = match store.get(t.id, &k).1 {
+                None => 0.0,
+                Some(Element::Value(Xfer::Num(n))) => n,
+                v => {
+                    drop(store);
+                    return Err(err(format!("{LOCATED}SharedTable.increment: value is a {}, not a number", type_name(&load(lua, v)?))));
+                }
             };
-            set(lua, &t, k, Value::Number(old + delta))?;
+            store.set(t.id, k, Some(Element::Value(Xfer::Num(old + delta)))).map_err(located)?;
             Ok(old)
         })?,
     )?;
@@ -208,10 +245,17 @@ pub fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
         "update",
         lua.create_function(|lua, (s, k, f): (Value, Value, mlua::Function)| {
             let t = arg(&s, 1)?;
-            check_key(&k)?;
-            let old: Value = t.raw_get(k.clone())?;
-            let new: Value = f.call(old)?;
-            set(lua, &t, k, new)
+            let k = key(&k)?;
+            let realm = realm(lua);
+            loop {
+                let (revision, old) = realm.lock().get(t.id, &k);
+                let new: Value = f.call(load(lua, old)?)?;
+                let value = store_value(lua, new, &mut Default::default())?;
+                let mut store = realm.lock();
+                if store.get(t.id, &k).0 == revision {
+                    return store.set(t.id, k, value).map_err(located);
+                }
+            }
         })?,
     )?;
     g.set("SharedTable", st)?;
@@ -234,8 +278,8 @@ pub fn seal(lua: &Lua) -> mlua::Result<()> {
     }
     let index = lua.create_function(|lua, (s, k): (Value, Value)| {
         let r = arg(&s, 1).and_then(|t| {
-            check_key(&k)?;
-            t.raw_get::<Value>(k)
+            let v = realm(lua).lock().get(t.id, &key(&k)?).1;
+            load(lua, v)
         });
         answer(lua, r)
     })?;
@@ -245,7 +289,7 @@ pub fn seal(lua: &Lua) -> mlua::Result<()> {
     })?;
     let index = crate::cmeta::wrap(lua, index, true)?;
     let newindex = crate::cmeta::wrap(lua, newindex, true)?;
-    let ud = make(lua, lua.create_table()?)?;
+    let ud = wrap(lua, realm(lua).lock().new_table())?;
     unsafe {
         lua.exec_raw::<()>((ud, index, newindex), |l| {
             use mlua::ffi;

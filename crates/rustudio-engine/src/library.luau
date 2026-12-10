@@ -1,6 +1,6 @@
 -- rustudio engine library: services and members written in Luau, following
 -- the public Roblox docs. Loaded once per runtime after the prelude.
-local create, fire = ...
+local create, fire, connect = ...
 local M = __rs_lua_methods
 -- The running thread's identity (src/security.rs; the globals go after load).
 local rs_identity = __rs_identity
@@ -444,39 +444,28 @@ function M.GetActor(self)
     return nil
 end
 
--- Actor messaging. One Luau state per side here, so a parallel handler
--- runs like a serial one (task.desynchronize / synchronize are no-ops);
--- either kind runs at the next resumption point after SendMessage.
-local actor_topics = setmetatable({}, { __mode = "k" })
-local function bind_message(actor, topic, fn)
+do
+local switch, send = __rs_actor_phase, __rs_actor_send
+local owns = __rs_actor_owns
+function task.synchronize()
+    if switch(coroutine.running(), false) then coroutine.yield() end
+end
+function task.desynchronize()
+    if switch(coroutine.running(), true) then coroutine.yield() end
+end
+local function bind_message(actor, topic, fn, parallel)
     if type(topic) ~= "string" then error("Unable to cast value to std::string", 3) end
     if type(fn) ~= "function" then error("Attempt to bind a non-function to message '" .. topic .. "'", 3) end
-    local topics = actor_topics[actor]
-    if not topics then topics = {}; actor_topics[actor] = topics end
-    local list = topics[topic]
-    if not list then list = {}; topics[topic] = list end
-    local c = { Connected = true, fn = fn }
-    function c.Disconnect() c.Connected = false; local i = table.find(list, c); if i then table.remove(list, i) end end
-    c.disconnect = c.Disconnect
-    table.insert(list, c)
-    return c
+    if not owns(actor) then error("rustudio: bind messages from the owning Actor", 0) end
+    return connect(actor, "ActorMessage:" .. topic, fn, false, false, parallel)
 end
 function M.BindToMessage(self, topic, fn) return bind_message(self, topic, fn) end
-function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn) end
+function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn, true) end
 function M.SendMessage(self, topic, ...)
     if type(topic) ~= "string" then error("Unable to cast value to std::string", 2) end
-    local actor, args = self, table.pack(...)
-    task.defer(function()
-        local list = actor_topics[actor] and actor_topics[actor][topic]
-        if not list then return end
-        for _, c in table.clone(list) do
-            if c.Connected then task.spawn(c.fn, table.unpack(args, 1, args.n)) end
-        end
-    end)
+    send(self, topic, ...)
 end
--- (Named: Studio's read "synchronize"/"desynchronize" in debug.info.)
-if not task.synchronize then function task.synchronize() end end
-if not task.desynchronize then function task.desynchronize() end end
+end
 
 ------------------------------------------------------------ AnimationTrack
 -- Tracks play KeyframeSequences (registered with KeyframeSequenceProvider,
@@ -1520,16 +1509,13 @@ Content = {
 }
 
 ------------------------------------------------- SharedTableRegistry
--- SharedTable itself is src/sharedtable.rs. One Luau state per side here,
--- so a SharedTable is shared by reference across every script and Actor of
--- that side; the registry hands out the same object by name.
-local shared_tables = {}
+do
+local get, set = __rs_get_shared, __rs_set_shared
 function M.GetSharedTable(self, name)
-    local t = shared_tables[name]
-    if not t then t = SharedTable.new(); shared_tables[name] = t end
-    return t
+    return get(name)
 end
-function M.SetSharedTable(self, name, t) shared_tables[name] = t end
+function M.SetSharedTable(self, name, t) set(name, t) end
+end
 
 ---------------------------------------------------------------- RunService
 -- Bound functions run every frame in priority order (lowest first), before

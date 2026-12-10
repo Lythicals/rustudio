@@ -32,6 +32,16 @@ use rustudio_core::mech;
 
 #[path = "runtime_signals.rs"]
 pub mod signal_timing;
+#[path = "actor_vm.rs"]
+mod actor_vm;
+#[path = "actor_snapshot.rs"]
+mod actor_snapshot;
+#[path = "actor_value.rs"]
+pub(crate) mod actor_value;
+#[path = "actor_datatype.rs"]
+mod actor_datatype;
+#[path = "actor_scheduler.rs"]
+mod actor_scheduler;
 
 #[path = "runtime_ext.rs"]
 pub mod ext;
@@ -165,7 +175,44 @@ pub fn in_simulation() -> bool {
     SIM_RUNNING.load(std::sync::atomic::Ordering::Relaxed) != 0 && IN_SIMULATION.with(|c| c.get())
 }
 
-pub struct World {
+// Keep the engine's single field inventory. A new field must belong to the
+// movable side state or to exactly one VM; channels type-check that split.
+macro_rules! world_fields {
+    (local { $($lv:vis $l:ident: $lt:ty,)* } side { $($(#[$a:meta])* $v:vis $f:ident: $t:ty,)* }) => {
+        /// Everything Lua callbacks touch, stored as Lua app data.
+        pub struct World {
+            $($lv $l: $lt,)*
+            $($(#[$a])* $v $f: $t,)*
+        }
+        #[derive(Default)]
+        struct LocalQueues { $($l: $lt,)* }
+        struct SideState { $($f: $t,)* }
+        impl World {
+            fn split(self) -> (Box<SideState>, LocalQueues) where SideState: Send {
+                (Box::new(SideState { $($f: self.$f,)* }), LocalQueues { $($l: self.$l,)* })
+            }
+            fn join(s: Box<SideState>, q: LocalQueues) -> Self {
+                Self { $($f: s.$f,)* $($l: q.$l,)* }
+            }
+        }
+    }
+}
+
+world_fields! {
+local {
+    actor_owner: Option<Ref>,
+    read_view: Option<std::sync::Arc<Document>>,
+    defer_depth: u32,
+    conn_seq: u64,
+    events: Vec<(Ref, String, Vec<Value>, u64, u32)>,
+    now: Vec<(Ref, String, Vec<Value>, u64)>,
+}
+side {
+    has_actors: bool,
+    actor_listeners: actor_scheduler::Listeners,
+    actor_events: Vec<actor_scheduler::Event>,
+    actor_messages: Vec<actor_vm::Message>,
+    actor_stops: Vec<(Option<Ref>, Vec<Ref>, bool)>,
     /// A privileged DataModel:Shutdown call asks the host to end Play.
     pub shutdown_requested: bool,
     pub doc: Option<Document>,
@@ -189,13 +236,6 @@ pub struct World {
     pub realtime: bool,
     /// Simulated one-way network latency in seconds (Player:GetNetworkPing()).
     pub network_ping: f64,
-    /// Signal fires waiting to be dispatched: (instance, event, args, last
-    /// connection id at fire time, deferred re-entrancy depth). Handlers
-    /// connected later don't get it.
-    events: Vec<(Ref, String, Vec<Value>, u64, u32)>,
-    /// Fires whose handlers run before the triggering engine call returns
-    /// (Workspace.SignalBehavior Immediate): see `signal_timing`.
-    now: Vec<(Ref, String, Vec<Value>, u64)>,
     /// The place's Workspace.SignalBehavior, read when the world is made.
     pub signal_mode: signal_timing::SignalMode,
     /// The settings Play runs with (Workspace.AuthorityMode Server forces
@@ -212,11 +252,6 @@ pub struct World {
     /// Server Authority: instances made inside simulation callbacks and
     /// their stitch keys (stitch.rs), taken by Play each frame.
     pub stitch: crate::stitch::Stitch,
-    /// Re-entrancy depth fires made now get (set while a deferred event's
-    /// handlers run).
-    defer_depth: u32,
-    /// Id of the newest connection / waiter.
-    conn_seq: u64,
     /// Instances were reparented, created or destroyed.
     pub structure_changed: bool,
     pub destroyed: HashSet<Ref>,
@@ -389,6 +424,7 @@ pub struct World {
     pub(crate) core_scripts_tagged: bool,
     /// Per-WorldRoot physics worlds created lazily by `WorldRoot:StepPhysics`.
     pub(crate) step_physics: HashMap<Ref, Box<rustudio_physics::physics::Physics>>,
+}
 }
 
 impl World {
@@ -593,6 +629,7 @@ impl Sched {
 
 struct Conn {
     id: u64,
+    live: std::sync::Arc<signal_timing::Link>,
     func: Function,
     owner: Option<Ref>,
     once: bool,
@@ -602,6 +639,7 @@ struct Conn {
     /// (globals_parity.rs): handlers inherit it even when `func` is a wrapper
     /// closure from another module (e.g. Roact's `SingleEventManager`).
     env: Option<Table>,
+    parallel: bool,
 }
 
 /// Maximum pre-connect invocations buffered per `(RemoteEvent, event)` before
@@ -924,14 +962,29 @@ fn signals(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Signals>> {
 
 impl World {
     pub fn new(doc: Document, mode: RunMode) -> Self {
+        let signal_mode = signal_timing::SignalMode::of(&doc);
+        let authority = rustudio_core::authority::effective(&doc);
+        let mut w = Self::with_document(Some(doc), mode, signal_mode);
+        w.authority = authority;
+        w
+    }
+
+    fn with_document(doc: Option<Document>, mode: RunMode, signal_mode: signal_timing::SignalMode) -> Self {
         World {
-            signal_mode: signal_timing::SignalMode::of(&doc),
-            authority: rustudio_core::authority::effective(&doc),
+            actor_owner: None,
+            read_view: None,
+            has_actors: false,
+            actor_listeners: Default::default(),
+            actor_events: Vec::new(),
+            actor_messages: Vec::new(),
+            actor_stops: Vec::new(),
+            signal_mode,
+            authority: Default::default(),
             sim: SimState::default(),
             camera_states: HashMap::new(),
             predicted: Default::default(),
             stitch: Default::default(),
-            doc: Some(doc),
+            doc,
             shutdown_requested: false,
             mode,
             side: Side::Server,
@@ -1023,15 +1076,31 @@ impl World {
     }
 
     pub fn d(&self) -> &Document {
-        self.doc
-            .as_ref()
+        self.doc.as_ref().or(self.read_view.as_deref())
             .expect("play document present while Lua runs")
     }
 
     pub fn dm(&mut self) -> &mut Document {
+        // Some public reads maintain a mutable, per-Document derived cache.
+        // They never receive mutable access to the borrowed live DataModel.
+        if self.doc.is_none() {
+            if let Some(view) = &self.read_view {
+                let mut mirror = rbx_dom_weak::with_scratch_refs(|| Document::from_play_dom(view.dom.clone(), view.title.clone()));
+                mirror.path.clone_from(&view.path);
+                mirror.cloud.clone_from(&view.cloud);
+                self.doc = Some(mirror);
+            }
+        }
         self.doc
             .as_mut()
             .expect("play document present while Lua runs")
+    }
+
+    fn vm_marks(&mut self, reader: doc::Reader, pos: &mut Option<u64>) -> doc::Marks {
+        if self.actor_owner.is_none() { return self.dm().marks_for(reader); }
+        let d = self.d();
+        let prev = pos.replace(d.journal_end());
+        prev.and_then(|p| d.marks_since(p)).map_or(doc::Marks::All, |m| doc::Marks::Some(m.to_vec()))
     }
 
     pub fn topbar_inset(&self, width: f32) -> LRect {
@@ -1119,6 +1188,7 @@ impl World {
     /// own preceding `Set`).
     pub fn fire_at_seq(&mut self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
         rustudio_core::telemetry::fired(name);
+        actor_scheduler::multicast(self, r, name, &args);
         if name == "Changed" || name.starts_with("Tag") {
             domains::services::on_fire(self, r, name, &args);
         }
@@ -1334,6 +1404,7 @@ inst_userdata!(LObj, "Object");
 struct LConn {
     key: (Ref, String),
     id: u64,
+    live: std::sync::Weak<signal_timing::Link>,
 }
 
 impl UserData for LConn {
@@ -1347,24 +1418,23 @@ impl UserData for LConn {
                     let key = key.split('\0').next().unwrap_or(&key);
                     let this = this.borrow::<LConn>()?.clone();
                     match key {
-                        "Connected" | "connected" => Ok(Value::Boolean(
-                            signals(lua)?
-                                .conns
-                                .get(&this.key)
-                                .is_some_and(|v| v.iter().any(|c| c.id == this.id)),
-                        )),
+                        "Connected" | "connected" => Ok(Value::Boolean(this.live.upgrade().is_some_and(|live| live.connected()))),
                         // (`disconnect` is the deprecated spelling Animate
                         // still uses.) A new function each read, as Studio's.
                         "Disconnect" | "disconnect" => {
                             let check = lua.create_function(|lua, this: AnyUserData| {
                                 let this = this.borrow::<LConn>()?.clone();
+                                let Some(live) = this.live.upgrade() else { return Ok(true); };
+                                live.disconnect();
                                 {
                                     let mut s = signals(lua)?;
-                                    s.remove_connections(&this.key, false, |c| c.id == this.id);
+                                    let same = |c: &Conn| c.id == this.id && std::sync::Arc::ptr_eq(&c.live, &live);
+                                    s.remove_connections(&this.key, false, same);
                                     if this.key.1 == "AncestryChanged" {
-                                        s.remove_connections(&this.key, true, |c| c.id == this.id);
+                                        s.remove_connections(&this.key, true, same);
                                     }
                                 }
+                                actor_scheduler::forget(lua, &this.key);
                                 prune_listener(lua, this.key.0);
                                 Ok(true)
                             })?;
@@ -1904,6 +1974,7 @@ fn member_self(lua: &Lua, args: &MultiValue, base: &str, name: &str) -> mlua::Re
     if !doc::is_a(&class, base) {
         return Err(expected());
     }
+    actor_vm::check_method(lua, class.as_str(), name)?;
     // (A method taken as a value, `inst.Destroy(inst)`: the same rule as
     // `inst:Destroy()` inside a simulation callback, sim_access.rs.)
     if in_simulation() {
@@ -2007,6 +2078,7 @@ fn not_member(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Error {
 fn namecall(lua: &Lua, name: &str, atom: i32, args: MultiValue) -> mlua::Result<MultiValue> {
     let this = opt_inst(&arg(&args, 0)).ok_or_else(|| rt_err("Instance expected"))?;
     let class_u = inst_class(lua, this)?.0;
+    if let Err(e) = actor_vm::check_method(lua, class_u.as_str(), name) { return checked(lua, Err(e)); }
     rustudio_core::telemetry::touch(class_u.as_str(), name);
     let rt = routes::route(class_u, name, atom);
     // Inside a simulation callback, a method without simulation access
@@ -2156,6 +2228,11 @@ pub(crate) fn hears(lua: &Lua, r: Ref, event: &str) -> bool {
     };
     let key = (r, event.to_string());
     s.conns.get(&key).is_some_and(|v| !v.is_empty()) || s.waiters.get(&key).is_some_and(|v| !v.is_empty())
+        || match lua.try_app_data_ref::<World>() {
+            Ok(Some(w)) => w.has_actors && w.actor_listeners.get(&key).is_some_and(|targets| targets.keys().any(|a| *a != w.actor_owner)),
+            Err(_) => true, // a native caller owns World; let fire route to the listening VMs
+            Ok(None) => false,
+        }
 }
 
 /// The class watches (`class_signals`) that instance `d` is one of.
@@ -2208,6 +2285,7 @@ fn signal(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Value> {
 /// gates first (security.rs), for members a rule names, then `index`.
 pub(crate) fn index_entry(lua: &Lua, r: Ref, key: &str, atom: i32) -> mlua::Result<Value> {
     let (class_u, parent) = inst_class(lua, r)?;
+    actor_vm::check_read(lua, class_u.as_str(), key)?;
     let rt = routes::route(class_u, key, atom);
     if rt.restricted {
         if let Some(v) = security::index_hook(lua, r, key)? {
@@ -2957,6 +3035,7 @@ fn mirror_vf_camera(w: &mut World, r: Ref, name: &str) {
 /// `inst.key = value` from a script (the Instance `__newindex`): the
 /// capability gates for members a rule names, then `newindex`.
 fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua::Result<()> {
+    actor_vm::require_serial(lua)?;
     let (class_u, _) = inst_class(lua, r)?;
     let rt = routes::route(class_u, key, atom);
     // Inside a simulation callback, a property without simulation access on
@@ -5183,6 +5262,9 @@ fn stop_script(lua: &Lua, r: Ref) {
         return;
     }
     // (lists taken out while Lua's debug.info runs)
+    if let Ok(mut w) = world(lua) {
+        if w.has_actors { let owner = w.actor_owner; w.actor_stops.push((owner, vec![r], false)); }
+    }
     stop_script_callbacks(lua, &HashSet::from([r]), false);
 }
 
@@ -5251,6 +5333,10 @@ fn stop_code_of(lua: &Lua, set: &HashSet<Ref>) {
     }
     let _scope = rustudio_core::bench::scope("stop_script_subtree");
     if let Ok(mut w) = world(lua) {
+        if w.has_actors {
+            let owner = w.actor_owner;
+            w.actor_stops.push((owner, set.iter().copied().collect(), true));
+        }
         for r in set {
             w.started.remove(r);
         }
@@ -5294,6 +5380,9 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
         prune_listener(lua, r);
     }
     retain_scheduled(lua, |th| !thread_runs_any(lua, th, set));
+    if let Some(mut a) = lua.app_data_mut::<actor_vm::Local>() {
+        a.retain(|th| !thread_runs_any(lua, th, set));
+    }
     retain_invokes(lua, |th| !thread_runs_any(lua, th, set));
     // Disconnect Lua-side signals (LuaSignal: InputObject.Changed /
     // GetPropertyChangedSignal) owned by any stopped script.
@@ -5502,6 +5591,7 @@ struct ProfileDepth(HashMap<usize, u32>);
 #[derive(Default)]
 struct ChildIndex {
     doc_id: u64,
+    cursor: Option<u64>,
     /// Parent → name → children that had that name there (maybe stale).
     by_parent: HashMap<Ref, HashMap<String, Vec<Ref>>>,
 }
@@ -5547,11 +5637,11 @@ fn find_named_child_plain(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<
     }
     drop(w);
     let mut w = world(lua)?;
-    let marks = w.dm().marks_for(doc::Reader::Children);
-    let d = w.d();
     let mut ix = lua
         .app_data_mut::<ChildIndex>()
         .ok_or_else(|| rt_err("child index missing"))?;
+    let marks = w.vm_marks(doc::Reader::Children, &mut ix.cursor);
+    let d = w.d();
     match marks {
         doc::Marks::Some(m) if ix.doc_id == d.id => {
             for mark in m {
@@ -5688,6 +5778,7 @@ fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>
     if !create {
         return Ok(None);
     }
+    actor_vm::require_serial(lua)?;
     security::check_create(lua, class)?;
     let service_name = match class {
         "RunService" => "Run Service",
@@ -6111,6 +6202,7 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                 let key = (x, name.clone());
                 if let Some(v) = s.conns.remove(&key) {
                     if name == "AncestryChanged" && !v.is_empty() {
+                        for c in &v { c.live.retire(); }
                         if let Some((_, old)) = s.destroyed_ancestry.insert(x, (cutoff, v)) {
                             for conn in old {
                                 s.forget_connection(&key, conn.owner);
@@ -7099,7 +7191,7 @@ end
 -- Studio: a non-function still answers a (dead) Connection; the failure
 -- goes to Output as an error, not to the caller (RE-DATATYPES signal.*).
 local function noop() end
-local function connect(self, fn, once)
+local function connect(self, fn, once, parallel)
     gate(self, "connect")
     if type(fn) ~= "function" then
         rs_output("error", "Attempt to connect failed: Passed value is not a function")
@@ -7107,17 +7199,16 @@ local function connect(self, fn, once)
         c:Disconnect()
         return c
     end
-    return rs_connect(self.__inst, self.__name, fn, once, false)
+    return rs_connect(self.__inst, self.__name, fn, once, false, parallel)
 end
 function Signal:Connect(fn) return connect(self, fn, false) end
 function Signal:Once(fn) return connect(self, fn, true) end
 Signal.connect = Signal.Connect
--- ConnectParallel needs a caller running in an Actor's VM (globals_parity.rs
--- actor_vm): a script under an Actor, or a module one of them required
--- (which may sit anywhere); checked before anything else.
+-- Modules execute on their requiring Actor's VM, regardless of their parent.
+local under_actor = __rs_actor_owns
 function Signal:ConnectParallel(fn)
-    if not __rs_caller_vm() then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
-    return connect(self, fn, false)
+    if not under_actor() and not __rs_caller_vm() then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    return connect(self, fn, false, true)
 end
 Signal.connectParallel = Signal.ConnectParallel
 function Signal:Wait()
@@ -7443,7 +7534,7 @@ fn lock_bridge(lua: &Lua) -> mlua::Result<()> {
     use crate::cmeta::lock;
     lock(lua, &lua.create_userdata(LInst(Ref::none(), rbx_dom_weak::Ustr::default()))?)?;
     lock(lua, &lua.create_userdata(LObj(Ref::none(), rbx_dom_weak::Ustr::default()))?)?;
-    lock(lua, &lua.create_userdata(LConn { key: (Ref::none(), String::new()), id: 0 })?)?;
+    lock(lua, &lua.create_userdata(LConn { key: (Ref::none(), String::new()), id: 0, live: Default::default() })?)?;
     let sig: AnyUserData = lua
         .globals()
         .get::<Function>("__rs_make_signal")?
@@ -7499,7 +7590,11 @@ fn callback_origin(e: &mlua::Error) -> Option<(String, u32)> {
 
 fn thread_arg(lua: &Lua, v: Option<Value>, what: &str) -> mlua::Result<Thread> {
     match v {
-        Some(Value::Function(f)) => domains::assets_cloud::scene::create_thread(lua,f),
+        Some(Value::Function(f)) => {
+            let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+            actor_vm::inherit(lua, &th)?;
+            Ok(th)
+        }
         Some(Value::Thread(t)) => Ok(t),
         _ => Err(rt_err(format!("{what} expects a function or thread"))),
     }
@@ -7527,9 +7622,17 @@ pub fn luau_flags() {
 
 impl Runtime {
     pub fn new() -> Result<Self, String> {
+        Self::new_vm(None)
+    }
+
+    fn new_vm(shared: Option<actor_vm::Resources>) -> Result<Self, String> {
         domains::plugin_api::freeze();
         luau_flags();
         let lua = Lua::new();
+        let actor = shared.is_some();
+        let (realm, access) = shared.unwrap_or_default();
+        lua.set_app_data(realm);
+        lua.set_app_data(access);
         // On mobile (iOS/wasm32 Jetsam caps), tighten Luau's GC goal so the
         // heap collects early instead of doubling before sweeping.
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -7666,20 +7769,23 @@ impl Runtime {
         interrupt_watchdog::register(callbacks as *mut mlua::ffi::lua_Callbacks);
         let rt = Runtime { lua, shared, callbacks };
         rustudio_core::load_trace::mark("runtime: hooks");
-        rt.install().map_err(|e| describe_error(&e))?;
+        rt.install(actor).map_err(|e| describe_error(&e))?;
         rustudio_core::load_trace::mark("runtime: installed");
         Ok(rt)
     }
 
-    fn install(&self) -> mlua::Result<()> {
+    fn install(&self, actor: bool) -> mlua::Result<()> {
         let lua = &self.lua;
         let g = lua.globals();
+        if !actor { lua.set_app_data(actor_scheduler::Host::default()); }
+        actor_vm::install(lua)?;
         install(lua, &g)?;
 
         let inst = lua.create_table()?;
         inst.set(
             "new",
             lua.create_function(|lua, args: MultiValue| {
+                actor_vm::require_serial(lua)?;
                 let class = match args.get(0) {
                     None => {
                         return Err(rt_err("missing argument #1 to 'new' (string expected)"));
@@ -7763,6 +7869,7 @@ impl Runtime {
         inst.set(
             "fromExisting",
             lua.create_function(|lua, v: Value| {
+                actor_vm::require_serial(lua)?;
                 let src = opt_inst(&v).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                 let class = world(lua)?.d().class_of(src).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                 security::check_create(lua, &class)?;
@@ -7875,6 +7982,7 @@ impl Runtime {
         task.set(
             "cancel",
             lua.create_function(move |lua, th: Thread| {
+                if let Some(mut a) = lua.app_data_mut::<actor_vm::Local>() { a.retain(|t| t != &th); }
                 {
                     let mut s = sched(lua)?;
                     // (a WaitForChild's tick stays: it disconnects the
@@ -8012,6 +8120,7 @@ impl Runtime {
                     };
                     (id, item_changed, touch, pending)
                 };
+                actor_scheduler::listen(lua, inst.0, &name, id);
                 let mut w = world(lua)?;
                 w.item_changed |= item_changed;
                 w.conn_seq = id;
@@ -8082,8 +8191,9 @@ impl Runtime {
             },
         )?;
         let rs_connect = lua.create_function(
-            |lua, (inst, name, f, once, dead): (LInst, String, Function, bool, Option<bool>)| {
+            |lua, (inst, name, f, once, dead, parallel): (LInst, String, Function, bool, Option<bool>, Option<bool>)| {
                 let dead = dead.unwrap_or(false);
+                let live = std::sync::Arc::new(signal_timing::Link::new());
                 let (id, pending) = {
                     let mut s = signals(lua)?;
                     s.next_id += 1;
@@ -8101,7 +8211,7 @@ impl Runtime {
                     } else {
                         crate::globals_parity::current_thread_env(lua)
                     };
-                    list.push(Conn { id, func: f, owner, once, ident: security::current(lua), env });
+                    list.push(Conn { id, live: live.clone(), func: f, owner, once, ident: security::current(lua), env, parallel: parallel == Some(true) });
                     s.note_connection(&key, owner);
                     if first {
                         s.note_name(inst.0, &name);
@@ -8126,6 +8236,7 @@ impl Runtime {
                     };
                     (id, pending)
                 };
+                actor_scheduler::listen(lua, inst.0, &name, id);
                 if let Some(mut w) = lua.app_data_mut::<World>() {
                     w.conn_seq = id;
                     w.item_changed |= name == "ItemChanged";
@@ -8138,6 +8249,7 @@ impl Runtime {
                 Ok(LConn {
                     key: (inst.0, name),
                     id,
+                    live: std::sync::Arc::downgrade(&live),
                 })
             },
         )?;
@@ -8185,7 +8297,7 @@ impl Runtime {
                 rs_wait,
                 rs_wait_signal,
                 rs_output,
-                rs_connect,
+                rs_connect.clone(),
                 rs_load_module,
                 rs_index,
                 rs_newindex,
@@ -8227,17 +8339,19 @@ impl Runtime {
         lock_bridge(lua)?;
         // Studio's fast member reads (runtime_routes.rs), once the bridge
         // objects exist.
-        if let Some((fast, data)) = routes::fast_index_fn(lua) {
-            let f: Function = lua.named_registry_value("rs_inst_index")?;
-            crate::cmeta::set_fast(lua, &f, fast, data)?;
-        }
-        if let Some((fast, data)) = routes::fast_newindex_fn(lua) {
-            let f: Function = lua.named_registry_value("rs_inst_newindex")?;
-            crate::cmeta::set_fast(lua, &f, fast, data)?;
-        }
-        if let Some((fast, data)) = routes::fast_namecall_fn(lua) {
-            let f: Function = lua.named_registry_value("rs_inst_namecall")?;
-            crate::cmeta::set_fast_call(lua, &f, fast, data)?;
+        if !actor {
+            if let Some((fast, data)) = routes::fast_index_fn(lua) {
+                let f: Function = lua.named_registry_value("rs_inst_index")?;
+                crate::cmeta::set_fast(lua, &f, fast, data)?;
+            }
+            if let Some((fast, data)) = routes::fast_newindex_fn(lua) {
+                let f: Function = lua.named_registry_value("rs_inst_newindex")?;
+                crate::cmeta::set_fast(lua, &f, fast, data)?;
+            }
+            if let Some((fast, data)) = routes::fast_namecall_fn(lua) {
+                let f: Function = lua.named_registry_value("rs_inst_namecall")?;
+                crate::cmeta::set_fast_call(lua, &f, fast, data)?;
+            }
         }
 
         // Engine services written in Lua (TweenService, Debris, DataStores…).
@@ -8717,7 +8831,8 @@ impl Runtime {
         let stop_lua_signals: Option<Function> = lua
             .load(include_str!("library.luau"))
             .set_name("=rustudio.library")
-            .call((rs_create, rs_fire))?;
+            .call((rs_create, rs_fire, rs_connect))?;
+        lua.set_named_registry_value("rs_actor_enums", g.get::<Value>("Enum")?)?;
         if let Some(stop_fn) = stop_lua_signals {
             lua.set_named_registry_value("rs_stop_lua_signals", stop_fn)?;
         }
@@ -8910,6 +9025,12 @@ impl Runtime {
     /// `run_script` at identity `ident` (plugins run at security::PLUGIN).
     pub fn run_script_as(&self, r: Ref, ident: u8) {
         let lua = &self.lua;
+        if ident == security::GAME && lua.app_data_ref::<actor_vm::Local>().is_none() {
+            if let Ok(Some(actor)) = find_ancestor(lua, r, |i| i.class == "Actor") {
+                if let Ok(mut w) = world(lua) { w.has_actors = true; }
+                return actor_scheduler::start(self, actor, r, ident);
+            }
+        }
         if let Ok(mut w) = world(lua) {
             if !w.started.insert(r) {
                 return;
@@ -9258,6 +9379,25 @@ impl Runtime {
             self.dispatch();
         }
         let _st = rustudio_core::bench::scope("rt_timers");
+        self.resume_due_timers(now, realtime, fixed_step);
+        actor_scheduler::timers(lua, dt);
+        if let Some(realm) = lua.app_data_ref::<crate::sharedtable::Realm>() { realm.collect(); }
+        drop(_st);
+        let _s2 = rustudio_core::bench::scope("rt_dispatch2");
+        self.dispatch();
+        drop(_s2);
+        ext::flush_terrain(lua);
+    }
+
+    fn step_actor_timers(&self, _dt: f64) {
+        let lua = &self.lua;
+        let (now, realtime) = { let w = lua.app_data_ref::<World>().expect("actor world"); (w.time, w.realtime) };
+        if let Ok(mut s) = sched(lua) { s.step += 1; }
+        self.resume_due_timers(now, realtime, !realtime && fixed_dt_env());
+    }
+
+    fn resume_due_timers(&self, now: f64, realtime: bool, fixed_step: bool) {
+        let lua = &self.lua;
         {
             let Ok(mut s) = sched(lua) else { return };
             let step = s.step;
@@ -9306,11 +9446,6 @@ impl Runtime {
                 || resume_thread_timed(lua, &t.thread, args),
             );
         }
-        drop(_st);
-        let _s2 = rustudio_core::bench::scope("rt_dispatch2");
-        self.dispatch();
-        drop(_s2);
-        ext::flush_terrain(lua);
     }
 
     /// Frees unparented instances no script can reach any more, as Roblox's
@@ -9325,6 +9460,8 @@ impl Runtime {
     /// document's journal so every reader drops it.
     pub fn collect(&self, pinned: &dyn Fn(Ref) -> bool, budget: usize) -> Vec<Ref> {
         let lua = &self.lua;
+        crate::sharedtable::prune_originals(lua);
+        let (actor_roots, actor_fresh) = actor_scheduler::roots(lua);
         let Some(mut c) = lua.app_data_mut::<Cache>() else {
             return Vec::new();
         };
@@ -9334,7 +9471,7 @@ impl Runtime {
         if w.doc.is_none() {
             return Vec::new();
         }
-        for r in c.fresh.drain(..) {
+        for r in c.fresh.drain(..).chain(actor_fresh) {
             if w.d().dom.get_by_ref(r).is_some_and(|i| i.parent().is_none()) {
                 if w.orphans.insert(r) && !w.gc_queue.is_empty() {
                     w.gc_queue.push(r);
@@ -9390,6 +9527,7 @@ impl Runtime {
             // every pass was 45-70 ms twice a second.
             let held = |x: Ref| {
                 pinned(x)
+                    || actor_roots.contains(&x)
                     || w.prop_ref_counts.get(&x).is_some_and(|&n| n > 0)
                     || c.slots.get(&x).is_some_and(|slot| {
                         // Slots contain only userdata or nil. Luau's
@@ -9606,8 +9744,11 @@ impl Runtime {
     pub fn dispatch(&self) {
         let lua = &self.lua;
         for _ in 0..mech::MAX_DISPATCH_ROUNDS {
+            if let Err(e) = domains::web_social::purchase::drain_disconnects(lua) { report(lua, &e); }
+            let actors_ran = actor_scheduler::pump(lua);
             let starting: Vec<Ref> = lua
                 .app_data_mut::<World>()
+                .filter(|w| w.actor_owner.is_none())
                 .map(|mut w| std::mem::take(&mut w.to_start))
                 .unwrap_or_default();
             {
@@ -9637,9 +9778,9 @@ impl Runtime {
             // deferred queue before the invocation point ends.
             let more = || {
                 sched(lua).is_ok_and(|s| !s.deferred.is_empty())
-                    || lua.app_data_ref::<World>().is_some_and(|w| !w.to_start.is_empty())
+                    || lua.app_data_ref::<World>().is_some_and(|w| w.actor_owner.is_none() && !w.to_start.is_empty())
             };
-            if deferred.is_empty() && events.is_empty() && !more() {
+            if deferred.is_empty() && events.is_empty() && !more() && !actors_ran {
                 if let Ok(mut s) = signals(lua) {
                     for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
                         let key = (r, "AncestryChanged".to_string());
@@ -9944,6 +10085,11 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if th.status() != ThreadStatus::Resumable {
         return;
     }
+    let args = match actor_vm::route(lua, th, args) {
+        Ok(Some(args)) => args,
+        Ok(None) => return,
+        Err(e) => { report(lua, &e); return; }
+    };
     // (One borrow: the outermost resume starts the timeout budget.)
     let outermost = lua.app_data_mut::<Budget>().is_some_and(|mut b| {
         let first = b.start.is_none();
@@ -11142,6 +11288,10 @@ pub fn check_syntax(source: &str, name: &str) -> Option<(usize, String)> {
         .find(|d| d.severity == DiagSeverity::Error)
         .map(|d| (d.line, format!("{name}:{}: {}", d.line, d.message)))
 }
+
+#[cfg(test)]
+#[path = "actor_tests.rs"]
+mod actor_tests;
 
 #[cfg(test)]
 mod tests {

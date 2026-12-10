@@ -30,6 +30,18 @@
 //!   depth constant for this path wasn't located; it uses the same 80.
 
 use super::*;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Only the source VM owns the closure. Destruction may retire an ancestry
+/// handler: it is no longer Connected but its already queued fire still runs.
+pub(super) struct Link(AtomicU8);
+impl Link {
+    pub fn new() -> Self { Self(AtomicU8::new(1)) }
+    pub fn connected(&self) -> bool { self.0.load(Ordering::Acquire) == 1 }
+    pub fn deliverable(&self) -> bool { self.0.load(Ordering::Acquire) != 0 }
+    pub fn disconnect(&self) { self.0.store(0, Ordering::Release); }
+    pub fn retire(&self) { let _ = self.0.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire); }
+}
 
 /// Deferred and immediate re-entrancy limit (MaxDeferReentrancyDepth's default).
 pub const MAX_REENTRANCY: u32 = 80;
@@ -259,18 +271,18 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     let key = (r, name.to_string());
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let funcs: Vec<(Function, u8, Option<Ref>, Option<Table>)> = s
+        let funcs: Vec<(Function, u8, Option<Ref>, Option<Table>, bool)> = s
             .conns
             .get(&key)
             .map(|v| {
                 v.iter()
-                    .filter(|c| c.id <= seq && ((c.ident >= super::security::CORE) == core_only))
-                    .map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone()))
+                    .filter(|c| c.live.connected() && c.id <= seq && ((c.ident >= super::security::CORE) == core_only))
+                    .map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone(), c.parallel))
                     .collect()
             })
             .unwrap_or_default();
         let mut removed = s.remove_connections(&key, false, |c| {
-            c.once && c.id <= seq && ((c.ident >= super::security::CORE) == core_only)
+            !c.live.connected() || c.once && c.id <= seq && ((c.ident >= super::security::CORE) == core_only)
         });
         let waiters = if !core_only {
             let all = s.waiters.remove(&key).unwrap_or_default();
@@ -288,10 +300,11 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
         (funcs, waiters, removed)
     };
     if removed {
+        actor_scheduler::forget(lua, &key);
         super::prune_listener(lua, key.0);
     }
-    for (f, ident, owner, env) in funcs {
-        let th = domains::assets_cloud::scene::create_thread(lua, f.clone()).inspect(|th| {
+    for (f, ident, owner, env, parallel) in funcs {
+        let th = actor_vm::signal_thread(lua, &f, parallel).inspect(|th| {
             super::security::set(th, ident);
             super::security::set_script(lua, th, owner);
             crate::globals_parity::set_thread_env(lua, th, env.as_ref());
@@ -310,16 +323,16 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
 fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let mut funcs: Vec<(Function, u8, Option<Ref>, Option<Table>)> = s
+        let mut funcs: Vec<(Function, u8, Option<Ref>, Option<Table>, bool)> = s
             .conns
             .get(key)
-            .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone())).collect())
+            .map(|v| v.iter().filter(|c| c.live.connected() && c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone(), c.parallel)).collect())
             .unwrap_or_default();
-        let mut removed = s.remove_connections(key, false, |c| c.once && c.id <= seq);
+        let mut removed = s.remove_connections(key, false, |c| !c.live.connected() || c.once && c.id <= seq);
         if key.1 == "AncestryChanged" {
             if let Some((cutoff, v)) = s.destroyed_ancestry.get(&key.0) {
                 if seq <= *cutoff {
-                    funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone())));
+                    funcs.extend(v.iter().filter(|c| c.live.deliverable() && c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone(), c.parallel)));
                     s.remove_connections(key, true, |c| c.once && c.id <= seq);
                 }
             }
@@ -335,6 +348,7 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
         (funcs, now.into_iter().map(|(_, t)| t).collect::<Vec<Thread>>(), removed)
     };
     if removed {
+        actor_scheduler::forget(lua, key);
         super::prune_listener(lua, key.0);
     }
     // Work count for the bench: handlers and waiters resumed.
@@ -346,12 +360,14 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     if world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
         funcs.reverse();
     }
-    for (f, ident, owner, env) in funcs {
+    for (f, ident, owner, env, parallel) in funcs {
         // A handler runs at its connector's identity and script owner, not the firer's,
         // on a spare thread when there is one (scene::handler_thread).
-        let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).inspect(|(th, _)| {
-            super::security::set_script(lua, th, owner);
-            crate::globals_parity::set_thread_env(lua, th, env.as_ref());
+        let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).and_then(|(th, rec)| {
+            actor_vm::set_parallel(lua, &th, parallel)?;
+            super::security::set_script(lua, &th, owner);
+            crate::globals_parity::set_thread_env(lua, &th, env.as_ref());
+            Ok((th, rec))
         });
         match th {
             Ok((th, reusable)) => {
